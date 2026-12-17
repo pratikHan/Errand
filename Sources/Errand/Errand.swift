@@ -123,17 +123,55 @@ public actor Errand {
         return request.id
     }
 
-    /// Saves several requests at once: either all are saved or none are.
+    /// Saves several independent requests at once: either all are saved or none are.
     ///
     /// - Throws: ``ErrandError/unknownWorker(_:)`` if any request has no registered worker,
     ///   or an error if they can't be saved.
     public func enqueue(_ requests: [WorkRequest]) async throws {
-        for request in requests where !registry.names.contains(request.workerName) {
-            throw ErrandError.unknownWorker(request.workerName)
-        }
+        try validate(requests)
         let now = clock.now
         try await store.insert(requests.map { WorkRecord(request: $0, enqueuedAt: now) })
         await scheduleBackgroundWork()
+    }
+
+    /// Saves a chain: its first stage is due straight away (after any initial delay), and each later
+    /// stage waits for the one before it. Either the whole chain is saved or none of it is.
+    ///
+    /// - Throws: ``ErrandError/emptyChain``, ``ErrandError/periodicWorkInChain``,
+    ///   ``ErrandError/duplicateWork(_:)``, ``ErrandError/unknownWorker(_:)``, or an error if it can't be saved.
+    public func enqueue(_ chain: WorkChain) async throws {
+        try validate(chain)
+        let (records, dependencies) = chain.makeRecords(uniqueName: nil, at: clock.now)
+        try await store.insert(records, dependencies: dependencies)
+        await scheduleBackgroundWork()
+    }
+
+    /// Saves a request under a unique name, as a one-request chain. See the `WorkChain` overload for the policies.
+    @discardableResult
+    public func enqueueUnique(_ name: String, policy: ExistingWorkPolicy, _ request: WorkRequest) async throws -> UniqueWorkOutcome {
+        try await enqueueUnique(name, policy: policy, WorkChain(request))
+    }
+
+    /// Saves a chain under a unique name, so only one piece of work with that name is unfinished at a time.
+    ///
+    /// If unfinished work already has the name, `policy` decides: keep it and drop the new chain,
+    /// replace it (cancelling it, and stopping it if it's running), or append the new chain to run after it.
+    /// A periodic request may be enqueued uniquely on its own, with `keep` or `replace`.
+    ///
+    /// - Throws: The errors enqueueing a chain throws, or ``ErrandError/cannotAppendToPeriodicWork(_:)``.
+    @discardableResult
+    public func enqueueUnique(_ name: String, policy: ExistingWorkPolicy, _ chain: WorkChain) async throws -> UniqueWorkOutcome {
+        try validate(chain)
+        let (records, dependencies) = chain.makeRecords(uniqueName: name, at: clock.now)
+        let (outcome, cancelled) = try await store.insertUnique(
+            records, dependencies: dependencies, name: name, policy: policy, at: clock.now
+        )
+        // The store has marked them cancelled; this also stops any that are running.
+        for id in cancelled {
+            _ = try? await executor.cancel(id)
+        }
+        await scheduleBackgroundWork()
+        return outcome
     }
 
     // MARK: Cancelling
@@ -162,6 +200,14 @@ public actor Errand {
         try await cancel(store.records(taggedWith: tag))
     }
 
+    /// Cancels all unfinished work enqueued under a unique name.
+    ///
+    /// - Returns: How many pieces of work were cancelled, not counting work that depends on them.
+    @discardableResult
+    public func cancelAll(uniqueName: String) async throws -> Int {
+        try await cancel(store.records(uniqueName: uniqueName))
+    }
+
     /// Cancels all unfinished work.
     ///
     /// - Returns: How many pieces of work were cancelled.
@@ -180,6 +226,11 @@ public actor Errand {
     /// The status of all work tagged with `tag`, oldest first.
     public func infos(taggedWith tag: String) async throws -> [WorkInfo] {
         try await store.records(taggedWith: tag).map(\.info)
+    }
+
+    /// The status of all work enqueued under a unique name, oldest first.
+    public func infos(uniqueName: String) async throws -> [WorkInfo] {
+        try await store.records(uniqueName: uniqueName).map(\.info)
     }
 
     /// The status of all work, oldest first.
@@ -212,6 +263,23 @@ public actor Errand {
         guard !isTerminated else { return }
         await scheduleBackgroundWork()
         task.setTaskCompleted(success: succeeded && !window.isClosed)
+    }
+
+    private func validate(_ requests: [WorkRequest]) throws {
+        for request in requests where !registry.names.contains(request.workerName) {
+            throw ErrandError.unknownWorker(request.workerName)
+        }
+        var seen: Set<WorkID> = []
+        for request in requests where !seen.insert(request.id).inserted {
+            throw ErrandError.duplicateWork(request.id)
+        }
+    }
+
+    private func validate(_ chain: WorkChain) throws {
+        let requests = chain.requests
+        guard !requests.isEmpty else { throw ErrandError.emptyChain }
+        if requests.count > 1, requests.contains(where: \.isPeriodic) { throw ErrandError.periodicWorkInChain }
+        try validate(requests)
     }
 
     private func cancel(_ records: [WorkRecord]) async throws -> Int {
@@ -258,4 +326,12 @@ public enum ErrandError: Error, Sendable, Hashable {
     case unknownWorker(String)
     /// There's no work with this ID.
     case notFound(WorkID)
+    /// The same request appears more than once in what was enqueued.
+    case duplicateWork(WorkID)
+    /// A chain has no requests.
+    case emptyChain
+    /// A chain with more than one request contains periodic work, which never finishes.
+    case periodicWorkInChain
+    /// Appending after unfinished periodic work under this unique name would wait forever.
+    case cannotAppendToPeriodicWork(String)
 }

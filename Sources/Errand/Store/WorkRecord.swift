@@ -8,6 +8,10 @@ package struct WorkRecord: Sendable, Hashable, Identifiable {
     package var state: WorkState
     /// The unique name the work was enqueued under, if any.
     package var uniqueName: String?
+    /// The input the worker gets: the request's own input, or its prerequisites' outputs once they finish.
+    package var input: WorkData
+    /// What happens to this work if a prerequisite fails.
+    package var failurePolicy: ChainFailurePolicy
     /// How many times a worker has started this work.
     package var runAttemptCount: Int
     /// How many runs ended asking to retry. Unlike ``runAttemptCount``, runs cut short by
@@ -32,11 +36,19 @@ package struct WorkRecord: Sendable, Hashable, Identifiable {
     ///
     /// Unblocked work may first run `request.initialDelay` after `enqueuedAt`.
     /// Blocked work has no run time until it's unblocked.
-    package init(request: WorkRequest, uniqueName: String? = nil, isBlocked: Bool = false, enqueuedAt: Date) {
+    package init(
+        request: WorkRequest,
+        uniqueName: String? = nil,
+        isBlocked: Bool = false,
+        failurePolicy: ChainFailurePolicy = .failDependents,
+        enqueuedAt: Date
+    ) {
         self.init(
             request: request,
             state: isBlocked ? .blocked : .enqueued,
             uniqueName: uniqueName,
+            input: request.input,
+            failurePolicy: failurePolicy,
             runAttemptCount: 0,
             retryCount: 0,
             progress: nil,
@@ -52,6 +64,8 @@ package struct WorkRecord: Sendable, Hashable, Identifiable {
         request: WorkRequest,
         state: WorkState,
         uniqueName: String?,
+        input: WorkData,
+        failurePolicy: ChainFailurePolicy,
         runAttemptCount: Int,
         retryCount: Int,
         progress: WorkData?,
@@ -64,6 +78,8 @@ package struct WorkRecord: Sendable, Hashable, Identifiable {
         self.request = request
         self.state = state
         self.uniqueName = uniqueName
+        self.input = input
+        self.failurePolicy = failurePolicy
         self.runAttemptCount = runAttemptCount
         self.retryCount = retryCount
         self.progress = progress

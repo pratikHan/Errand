@@ -137,7 +137,7 @@ package actor WorkExecutor {
             id: id,
             runAttemptCount: started.runAttemptCount,
             tags: started.request.tags,
-            inputData: started.request.input,
+            inputData: started.input,
             checkpointData: started.progress
         ) { [self] progress in
             try await saveCheckpoint(progress, for: id, token: token)
@@ -155,7 +155,13 @@ package actor WorkExecutor {
             return .expired
         case .cancelled: return .cancelled
         case .terminated: return .abandoned
-        case nil: return try await apply(result, to: started)
+        case nil:
+            do {
+                return try await apply(result, to: started)
+            } catch WorkStateError.invalidTransition(let from, _) {
+                // Finished elsewhere while running, such as cancelled by a unique-work `replace`.
+                return from == .cancelled ? .cancelled : .notRunnable(from)
+            }
         }
     }
 

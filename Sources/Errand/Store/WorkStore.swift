@@ -55,37 +55,112 @@ package actor WorkStore {
         try insert([record])
     }
 
-    /// Saves new records in one transaction. If any insert fails, none are saved.
-    package func insert(_ records: [WorkRecord]) throws {
+    /// Saves new records, and the dependencies between them, in one transaction.
+    /// If any insert fails, none are saved.
+    ///
+    /// Insert prerequisites in the same call as, or before, the work that depends on them.
+    package func insert(_ records: [WorkRecord], dependencies: [WorkDependency] = []) throws {
+        try db.transaction {
+            try insertRows(records, dependencies: dependencies)
+        }
+    }
+
+    /// Saves new work under a unique name, in one transaction, applying `policy` if unfinished
+    /// work already has the name.
+    ///
+    /// - `keep`: nothing is saved.
+    /// - `replace`: the existing unfinished work is cancelled (with everything that depends on it), then the new work is saved.
+    /// - `append`: the new work's first stage is blocked until the existing unfinished leaves finish.
+    ///
+    /// - Returns: What happened, and the IDs this call cancelled directly. Any of those that are
+    ///   running must also be stopped by the caller.
+    /// - Throws: ``ErrandError/cannotAppendToPeriodicWork(_:)`` when appending after periodic work, which never finishes.
+    package func insertUnique(
+        _ records: [WorkRecord],
+        dependencies: [WorkDependency],
+        name: String,
+        policy: ExistingWorkPolicy,
+        at now: Date
+    ) throws -> (outcome: UniqueWorkOutcome, cancelled: [WorkID]) {
+        try db.transaction {
+            let existing = try unfinishedRecords(uniqueName: name)
+            guard !existing.isEmpty else {
+                try insertRows(records, dependencies: dependencies)
+                return (.enqueued, [])
+            }
+            switch policy {
+            case .keep:
+                return (.kept, [])
+            case .replace:
+                var cancelled: [WorkID] = []
+                for record in existing {
+                    // An earlier cancel in this loop may already have cascaded to it.
+                    guard let current = try fetch(record.id), !current.state.isFinished else { continue }
+                    try applyTransition(record.id, on: .cancel, at: now)
+                    try resolveDependents(of: record.id, at: now)
+                    cancelled.append(record.id)
+                }
+                try insertRows(records, dependencies: dependencies)
+                return (.replaced, cancelled)
+            case .append:
+                let leaves = try unfinishedLeaves(uniqueName: name)
+                if leaves.contains(where: \.request.isPeriodic) { throw ErrandError.cannotAppendToPeriodicWork(name) }
+                let dependents = Set(dependencies.map(\.work))
+                var records = records
+                var dependencies = dependencies
+                for index in records.indices where !dependents.contains(records[index].id) {
+                    records[index].state = .blocked
+                    records[index].nextRunAt = nil
+                    for (position, leaf) in leaves.enumerated() {
+                        dependencies.append(WorkDependency(work: records[index].id, prerequisite: leaf.id, position: position))
+                    }
+                }
+                try insertRows(records, dependencies: dependencies)
+                return (.appended, [])
+            }
+        }
+    }
+
+    private func insertRows(_ records: [WorkRecord], dependencies: [WorkDependency]) throws {
         let insertWork = try db.prepare("""
             INSERT INTO work (id, state, unique_name, request, run_attempt_count, progress, output,
                               enqueued_at, next_run_at, updated_at, finished_at, retry_count,
-                              requires_network, requires_power)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                              requires_network, requires_power, input, failure_policy)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """)
         let insertTag = try db.prepare("INSERT INTO work_tag (work_id, tag) VALUES (?, ?)")
-        try db.transaction {
-            for record in records {
-                try insertWork.run(
-                    .text(record.id.description),
-                    .text(record.state.rawValue),
-                    .optionalText(record.uniqueName),
-                    .blob(try encoder.encode(record.request)),
-                    .integer(Int64(record.runAttemptCount)),
-                    .optionalBlob(record.progress?.bytes),
-                    .optionalBlob(record.output?.bytes),
-                    .date(record.enqueuedAt),
-                    .optionalDate(record.nextRunAt),
-                    .date(record.updatedAt),
-                    .optionalDate(record.finishedAt),
-                    .integer(Int64(record.retryCount)),
-                    .bool(record.request.constraints.requiresNetworkConnectivity),
-                    .bool(record.request.constraints.requiresExternalPower)
-                )
-                for tag in record.request.tags {
-                    try insertTag.run(.text(record.id.description), .text(tag))
-                }
+        let insertDependency = try db.prepare(
+            "INSERT INTO work_dependency (work_id, prerequisite_id, position) VALUES (?, ?, ?)"
+        )
+        for record in records {
+            try insertWork.run(
+                .text(record.id.description),
+                .text(record.state.rawValue),
+                .optionalText(record.uniqueName),
+                .blob(try encoder.encode(record.request)),
+                .integer(Int64(record.runAttemptCount)),
+                .optionalBlob(record.progress?.bytes),
+                .optionalBlob(record.output?.bytes),
+                .date(record.enqueuedAt),
+                .optionalDate(record.nextRunAt),
+                .date(record.updatedAt),
+                .optionalDate(record.finishedAt),
+                .integer(Int64(record.retryCount)),
+                .bool(record.request.constraints.requiresNetworkConnectivity),
+                .bool(record.request.constraints.requiresExternalPower),
+                .blob(record.input.bytes),
+                .text(record.failurePolicy.rawValue)
+            )
+            for tag in record.request.tags {
+                try insertTag.run(.text(record.id.description), .text(tag))
             }
+        }
+        for dependency in dependencies {
+            try insertDependency.run(
+                .text(dependency.work.description),
+                .text(dependency.prerequisite.description),
+                .integer(Int64(dependency.position))
+            )
         }
     }
 
@@ -99,6 +174,13 @@ package actor WorkStore {
     ///
     /// Every transition is also appended to the record's ``history(for:)``.
     ///
+    /// When work finishes, the work that depends on it is resolved in the same transaction:
+    /// - a cancelled prerequisite cancels it;
+    /// - a failed prerequisite fails it, unless its ``ChainFailurePolicy`` is `runDependents`;
+    /// - once every prerequisite has finished, it's unblocked with its merged input (see ``WorkChain``),
+    ///   due after its initial delay.
+    /// Cancelling or failing work this way cascades down the chain.
+    ///
     /// - Throws: ``WorkStoreError/notFound(_:)`` or ``WorkStateError/invalidTransition(from:event:)``.
     @discardableResult
     package func transition(
@@ -108,18 +190,57 @@ package actor WorkStore {
         update: @Sendable (inout WorkRecord) -> Void = { _ in }
     ) throws -> WorkRecord {
         try db.transaction {
-            guard var record = try fetch(id) else { throw WorkStoreError.notFound(id) }
-            let from = record.state
-            let to = try from.next(on: event)
-            record.state = to
-            update(&record)
-            record.state = to
-            record.updatedAt = now
-            record.nextRunAt = to == .enqueued ? (record.nextRunAt ?? now) : nil
-            if to.isFinished { record.finishedAt = now }
-            try save(record)
-            try appendTransition(id: id, event: event, from: from, to: to, at: now)
+            let record = try applyTransition(id, on: event, at: now, update: update)
+            if record.state.isFinished {
+                try resolveDependents(of: id, at: now)
+            }
             return record
+        }
+    }
+
+    /// Changes one record's state, without resolving dependents. Call inside a transaction.
+    @discardableResult
+    private func applyTransition(
+        _ id: WorkID,
+        on event: WorkEvent,
+        at now: Date,
+        update: (inout WorkRecord) -> Void = { _ in }
+    ) throws -> WorkRecord {
+        guard var record = try fetch(id) else { throw WorkStoreError.notFound(id) }
+        let from = record.state
+        let to = try from.next(on: event)
+        record.state = to
+        update(&record)
+        record.state = to
+        record.updatedAt = now
+        record.nextRunAt = to == .enqueued ? (record.nextRunAt ?? now) : nil
+        if to.isFinished { record.finishedAt = now }
+        try save(record)
+        try appendTransition(id: id, event: event, from: from, to: to, at: now)
+        return record
+    }
+
+    /// Resolves the blocked work that depends on `id`, which has just finished, and so on down the chain.
+    private func resolveDependents(of id: WorkID, at now: Date) throws {
+        var finished = [id]
+        while let prerequisite = finished.popLast() {
+            for dependent in try blockedDependents(of: prerequisite) {
+                let prerequisites = try prerequisiteStates(of: dependent.id)
+                if prerequisites.contains(where: { $0.state == .cancelled }) {
+                    try applyTransition(dependent.id, on: .cancel, at: now)
+                    finished.append(dependent.id)
+                } else if prerequisites.contains(where: { $0.state == .failed }), dependent.failurePolicy == .failDependents {
+                    try applyTransition(dependent.id, on: .fail, at: now)
+                    finished.append(dependent.id)
+                } else if prerequisites.allSatisfy({ $0.state.isFinished }) {
+                    let input = WorkChain.mergedInput(own: dependent.request.input, prerequisiteOutputs: prerequisites.map(\.output))
+                    let nextRunAt = now.addingTimeInterval(dependent.request.initialDelay.seconds)
+                    try applyTransition(dependent.id, on: .unblock, at: now) {
+                        $0.input = input
+                        $0.nextRunAt = nextRunAt
+                    }
+                }
+            }
         }
     }
 
@@ -161,7 +282,15 @@ package actor WorkStore {
     /// - Returns: How many records were deleted.
     @discardableResult
     package func prune(finishedBefore cutoff: Date) throws -> Int {
-        try db.prepare("DELETE FROM work WHERE finished_at IS NOT NULL AND finished_at < ? RETURNING id")
+        // Keep finished prerequisites of unfinished work: their outputs become its input.
+        try db.prepare("""
+            DELETE FROM work WHERE finished_at IS NOT NULL AND finished_at < ?
+            AND NOT EXISTS (
+                SELECT 1 FROM work_dependency JOIN work AS dependent ON dependent.id = work_dependency.work_id
+                WHERE work_dependency.prerequisite_id = work.id AND dependent.finished_at IS NULL
+            )
+            RETURNING id
+            """)
             .query(.date(cutoff)) { _ in () }
             .count
     }
@@ -197,6 +326,21 @@ package actor WorkStore {
     package func records(uniqueName: String) throws -> [WorkRecord] {
         try db.prepare("SELECT \(Self.columns) FROM work WHERE unique_name = ? ORDER BY work.rowid")
             .query(.text(uniqueName), row: decodeRecord)
+    }
+
+    /// The IDs of the work `id` waits for, in input order.
+    package func prerequisites(of id: WorkID) throws -> [WorkID] {
+        try db.prepare("SELECT prerequisite_id FROM work_dependency WHERE work_id = ? ORDER BY position")
+            .query(.text(id.description)) { try Self.workID($0.text(0)) }
+    }
+
+    /// The IDs of the work that waits for `id`, in insertion order.
+    package func dependents(of id: WorkID) throws -> [WorkID] {
+        try db.prepare("""
+            SELECT work_dependency.work_id FROM work_dependency JOIN work ON work.id = work_dependency.work_id
+            WHERE work_dependency.prerequisite_id = ? ORDER BY work.rowid
+            """)
+            .query(.text(id.description)) { try Self.workID($0.text(0)) }
     }
 
     /// `enqueued` records whose `nextRunAt` is at or before `now`, soonest first.
@@ -266,8 +410,51 @@ package actor WorkStore {
 
     private static let columns = """
         work.id, work.state, work.unique_name, work.request, work.run_attempt_count, work.progress, work.output, \
-        work.enqueued_at, work.next_run_at, work.updated_at, work.finished_at, work.retry_count
+        work.enqueued_at, work.next_run_at, work.updated_at, work.finished_at, work.retry_count, \
+        work.input, work.failure_policy
         """
+
+    private func unfinishedRecords(uniqueName: String) throws -> [WorkRecord] {
+        try db.prepare("""
+            SELECT \(Self.columns) FROM work WHERE unique_name = ? AND finished_at IS NULL ORDER BY work.rowid
+            """)
+            .query(.text(uniqueName), row: decodeRecord)
+    }
+
+    /// Unfinished work under `uniqueName` that no other unfinished work under the name waits for.
+    private func unfinishedLeaves(uniqueName: String) throws -> [WorkRecord] {
+        try db.prepare("""
+            SELECT \(Self.columns) FROM work WHERE unique_name = ? AND finished_at IS NULL
+            AND NOT EXISTS (
+                SELECT 1 FROM work_dependency JOIN work AS dependent ON dependent.id = work_dependency.work_id
+                WHERE work_dependency.prerequisite_id = work.id
+                AND dependent.unique_name = work.unique_name AND dependent.finished_at IS NULL
+            )
+            ORDER BY work.rowid
+            """)
+            .query(.text(uniqueName), row: decodeRecord)
+    }
+
+    private func blockedDependents(of id: WorkID) throws -> [WorkRecord] {
+        try db.prepare("""
+            SELECT \(Self.columns) FROM work JOIN work_dependency ON work_dependency.work_id = work.id
+            WHERE work_dependency.prerequisite_id = ? AND work.state = ? ORDER BY work.rowid
+            """)
+            .query(.text(id.description), .text(WorkState.blocked.rawValue), row: decodeRecord)
+    }
+
+    private func prerequisiteStates(of id: WorkID) throws -> [(state: WorkState, output: WorkData?)] {
+        try db.prepare("""
+            SELECT work.state, work.output FROM work_dependency JOIN work ON work.id = work_dependency.prerequisite_id
+            WHERE work_dependency.work_id = ? ORDER BY work_dependency.position
+            """)
+            .query(.text(id.description)) { row in
+                guard let state = WorkState(rawValue: row.text(0)) else {
+                    throw WorkStoreError.corruptRecord(id: id.description, reason: "prerequisite has unknown state \(row.text(0))")
+                }
+                return (state, row.isNull(1) ? nil : WorkData(bytes: row.blob(1)))
+            }
+    }
 
     private func fetch(_ id: WorkID) throws -> WorkRecord? {
         try db.prepare("SELECT \(Self.columns) FROM work WHERE id = ?")
@@ -279,7 +466,7 @@ package actor WorkStore {
     private func save(_ record: WorkRecord) throws {
         try db.prepare("""
             UPDATE work SET state = ?, run_attempt_count = ?, progress = ?, output = ?,
-                            next_run_at = ?, updated_at = ?, finished_at = ?, retry_count = ?
+                            next_run_at = ?, updated_at = ?, finished_at = ?, retry_count = ?, input = ?
             WHERE id = ?
             """)
             .run(
@@ -291,6 +478,7 @@ package actor WorkStore {
                 .date(record.updatedAt),
                 .optionalDate(record.finishedAt),
                 .integer(Int64(record.retryCount)),
+                .blob(record.input.bytes),
                 .text(record.id.description)
             )
     }
@@ -305,6 +493,9 @@ package actor WorkStore {
         guard let state = WorkState(rawValue: row.text(1)) else {
             throw WorkStoreError.corruptRecord(id: id, reason: "unknown state \(row.text(1))")
         }
+        guard let failurePolicy = ChainFailurePolicy(rawValue: row.text(13)) else {
+            throw WorkStoreError.corruptRecord(id: id, reason: "unknown failure policy \(row.text(13))")
+        }
         let request: WorkRequest
         do {
             request = try decoder.decode(WorkRequest.self, from: row.blob(3))
@@ -318,6 +509,8 @@ package actor WorkStore {
             request: request,
             state: state,
             uniqueName: row.isNull(2) ? nil : row.text(2),
+            input: WorkData(bytes: row.blob(12)),
+            failurePolicy: failurePolicy,
             runAttemptCount: Int(row.integer(4)),
             retryCount: Int(row.integer(11)),
             progress: row.isNull(5) ? nil : WorkData(bytes: row.blob(5)),
@@ -373,7 +566,9 @@ package actor WorkStore {
             finished_at       REAL,
             retry_count       INTEGER NOT NULL,
             requires_network  INTEGER NOT NULL,
-            requires_power    INTEGER NOT NULL
+            requires_power    INTEGER NOT NULL,
+            input             BLOB NOT NULL,
+            failure_policy    TEXT NOT NULL
         );
         CREATE INDEX work_state_next_run ON work (state, next_run_at);
         CREATE INDEX work_unique_name ON work (unique_name) WHERE unique_name IS NOT NULL;
@@ -395,6 +590,14 @@ package actor WorkStore {
             at         REAL NOT NULL
         );
         CREATE INDEX work_transition_work_id ON work_transition (work_id, seq);
+
+        CREATE TABLE work_dependency (
+            work_id         TEXT NOT NULL REFERENCES work (id) ON DELETE CASCADE,
+            prerequisite_id TEXT NOT NULL REFERENCES work (id) ON DELETE CASCADE,
+            position        INTEGER NOT NULL,
+            PRIMARY KEY (work_id, prerequisite_id)
+        ) WITHOUT ROWID;
+        CREATE INDEX work_dependency_prerequisite_id ON work_dependency (prerequisite_id);
         """,
     ]
 

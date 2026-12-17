@@ -461,3 +461,38 @@ extension WorkExecutorTests {
         #expect(try await harness.store.recoverInterruptedWork(at: harness.clock.now) == [id])
     }
 }
+
+extension WorkExecutorTests {
+    // MARK: Chains
+
+    @Test func workerGetsItsPrerequisiteOutputAsInput() async throws {
+        let harness = try Harness { .success(try $0.input(Int.self) + 1) }
+        let (records, dependencies) = WorkChain(WorkRequest(workerName: ScriptedWorker.name, input: try WorkData(1)))
+            .then(WorkRequest(workerName: ScriptedWorker.name))
+            .makeRecords(uniqueName: nil, at: harness.clock.now)
+        try await harness.store.insert(records, dependencies: dependencies)
+
+        #expect(try await harness.executor.runDueWork() == [records[0].id: .succeeded, records[1].id: .succeeded])
+        #expect(try await harness.record(records[1].id).output?.decode(Int.self) == 3)
+    }
+
+    @Test func workCancelledInTheStoreWhileRunningEndsCancelled() async throws {
+        let started = Signal()
+        let release = Signal()
+        let harness = try Harness { _ in
+            started.fire()
+            await release.wait()
+            return .success
+        }
+        let id = try await harness.enqueue()
+        let run = Task { try await harness.executor.execute(id) }
+        await started.wait()
+
+        // As a unique-work `replace` does: cancelled on disk, not through the executor.
+        try await harness.store.transition(id, on: .cancel, at: harness.clock.now)
+        release.fire()
+
+        #expect(try await run.value == .cancelled)
+        #expect(try await harness.record(id).state == .cancelled)
+    }
+}

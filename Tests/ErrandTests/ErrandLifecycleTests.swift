@@ -353,3 +353,165 @@ private let noJitter = BackoffPolicy.exponential(initialDelay: .seconds(10), jit
         #expect(try await second.info(for: id)?.state == .succeeded)
     }
 }
+
+/// Arithmetic steps chosen by tag, so one worker type can play every role in a chain.
+private let arithmetic: @Sendable (WorkContext) async throws -> WorkResult = { context in
+    switch context.tags.first {
+    case "double": .success(try context.input(Int.self) * 2)
+    case "add1": .success(try context.input(Int.self) + 1)
+    case "add2": .success(try context.input(Int.self) + 2)
+    case "sum": .success(try context.input([Int].self).reduce(0, +))
+    case "fail": .failure
+    default: .success(try context.input(Int.self))
+    }
+}
+
+private func step(_ tag: String, input: Int? = nil) throws -> WorkRequest {
+    if let input {
+        try WorkRequest(ScriptedWorker.self, input: input, tags: [tag])
+    } else {
+        WorkRequest(ScriptedWorker.self, tags: [tag])
+    }
+}
+
+@Suite(.timeLimit(.minutes(1))) struct ErrandChainTests {
+    @Test func chainRunsInOrderPassingOutputsAlong() async throws {
+        let device = Device()
+        let order = Box<[String]>([])
+        let errand = try device.launch { context in
+            await order.append(context.tags.first ?? "")
+            return try await arithmetic(context)
+        }
+        let start = try step("start", input: 3)
+        let sum = try step("sum")
+        try await errand.enqueue(
+            WorkChain(start).then(try step("double")).then([try step("add1"), try step("add2")]).then(sum)
+        )
+        #expect(device.scheduler.pendingRequests.count == 2)
+
+        let report = try await device.scheduler.runBackgroundTask(.processing)
+
+        #expect(report.completion == .completed(success: true))
+        // 3 → 6 → (7, 8) → 15
+        #expect(try await errand.info(for: sum.id)?.output?.decode(Int.self) == 15)
+        let ran = try #require(await order.value)
+        #expect(ran.first == "start" && ran[1] == "double" && Set(ran[2...3]) == ["add1", "add2"] && ran.last == "sum")
+        #expect(try await errand.allInfos().allSatisfy { $0.state == .succeeded })
+        #expect(device.scheduler.pendingRequests.isEmpty)
+    }
+
+    @Test func failureStopsTheRestOfTheChain() async throws {
+        let device = Device()
+        let ran = Box<Int>(0)
+        let errand = try device.launch { context in
+            await ran.increment()
+            return try await arithmetic(context)
+        }
+        let first = try step("fail")
+        try await errand.enqueue(WorkChain(first).then(try step("double")).then(try step("double")))
+
+        try await device.scheduler.runBackgroundTask(.processing)
+
+        #expect(await ran.value == 1)
+        #expect(try await errand.allInfos().map(\.state) == [.failed, .failed, .failed])
+    }
+
+    @Test func chainsSurviveACrashMidRun() async throws {
+        let device = Device()
+        let started = Signal()
+        let first = try device.launch { context in
+            started.fire()
+            try await sleepUntilCancelled()
+            return .success
+        }
+        let a = try step("start", input: 5)
+        let b = try step("double")
+        try await first.enqueue(WorkChain(a).then(b))
+        let window = Task { try await device.scheduler.runBackgroundTask(.processing) }
+        await started.wait()
+        await device.scheduler.crash(first)
+        _ = try await window.value
+
+        let second = try device.launch(arithmetic)
+        try await second.start()
+        #expect(try await second.info(for: b.id)?.state == .blocked)
+        try await device.scheduler.runBackgroundTask(.processing)
+        #expect(try await second.info(for: b.id)?.output?.decode(Int.self) == 10)
+    }
+
+    @Test func invalidChainsAreRejectedWithoutSavingAnything() async throws {
+        let device = Device()
+        let errand = try device.launch(arithmetic)
+        let a = try step("start", input: 1)
+
+        await #expect(throws: ErrandError.emptyChain) { try await errand.enqueue(WorkChain([])) }
+        await #expect(throws: ErrandError.duplicateWork(a.id)) { try await errand.enqueue(WorkChain(a).then(a)) }
+        await #expect(throws: ErrandError.periodicWorkInChain) {
+            try await errand.enqueue(WorkChain(a).then(.periodic(ScriptedWorker.self, interval: .seconds(3600))))
+        }
+        await #expect(throws: ErrandError.unknownWorker("missing")) {
+            try await errand.enqueue(WorkChain(a).then(WorkRequest(workerName: "missing")))
+        }
+        #expect(try await errand.allInfos().isEmpty)
+        #expect(device.scheduler.pendingRequests.isEmpty)
+    }
+
+    // MARK: Unique work
+
+    @Test func keepDropsTheNewWork() async throws {
+        let device = Device()
+        let errand = try device.launch(arithmetic)
+        let sync = WorkRequest.periodic(ScriptedWorker.self, interval: .seconds(3600))
+        #expect(try await errand.enqueueUnique("sync", policy: .keep, sync) == .enqueued)
+        #expect(try await errand.enqueueUnique("sync", policy: .keep, .periodic(ScriptedWorker.self, interval: .seconds(7200))) == .kept)
+        #expect(try await errand.infos(uniqueName: "sync").map(\.id) == [sync.id])
+    }
+
+    @Test func replaceStopsRunningWorkAndRunsTheNewWork() async throws {
+        let device = Device()
+        let started = Signal()
+        let errand = try device.launch { context in
+            if context.tags.contains("slow") {
+                started.fire()
+                try await sleepUntilCancelled()
+            }
+            return .success
+        }
+        let old = WorkRequest(ScriptedWorker.self, tags: ["slow"])
+        let new = WorkRequest(ScriptedWorker.self)
+        try await errand.enqueueUnique("upload", policy: .replace, old)
+        let window = Task { try await device.scheduler.runBackgroundTask(.processing) }
+        await started.wait()
+
+        #expect(try await errand.enqueueUnique("upload", policy: .replace, new) == .replaced)
+
+        // The window carries on and picks up the replacement.
+        #expect(try await window.value.completion == .completed(success: true))
+        #expect(try await errand.info(for: old.id)?.state == .cancelled)
+        #expect(try await errand.info(for: new.id)?.state == .succeeded)
+    }
+
+    @Test func appendRunsAfterTheExistingWorkWithItsOutput() async throws {
+        let device = Device()
+        let errand = try device.launch(arithmetic)
+        let first = try step("start", input: 4)
+        let appended = try step("double")
+        #expect(try await errand.enqueueUnique("calc", policy: .append, first) == .enqueued)
+        #expect(try await errand.enqueueUnique("calc", policy: .append, appended) == .appended)
+        #expect(try await errand.info(for: appended.id)?.state == .blocked)
+
+        try await device.scheduler.runBackgroundTask(.processing)
+        #expect(try await errand.info(for: appended.id)?.output?.decode(Int.self) == 8)
+    }
+
+    @Test func cancelAllByUniqueNameCancelsTheChain() async throws {
+        let device = Device()
+        let errand = try device.launch(arithmetic)
+        try await errand.enqueueUnique("calc", policy: .keep, WorkChain(try step("start", input: 1)).then(try step("double")))
+        try await errand.enqueue(try step("start", input: 2))
+
+        #expect(try await errand.cancelAll(uniqueName: "calc") == 1)   // the second was cancelled by the cascade
+        #expect(try await errand.infos(uniqueName: "calc").allSatisfy { $0.state == .cancelled })
+        #expect(try await errand.allInfos().filter { $0.state == .enqueued }.count == 1)
+    }
+}

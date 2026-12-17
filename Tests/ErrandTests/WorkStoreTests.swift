@@ -400,3 +400,186 @@ extension WorkStoreTests {
         #expect(try await reopened.record(record.id)?.state == .enqueued)
     }
 }
+
+extension WorkStoreTests {
+    // MARK: Chains
+
+    /// Inserts `chain` and returns its records' IDs, stage by stage.
+    private func insert(_ chain: WorkChain, into store: WorkStore, uniqueName: String? = nil) async throws -> [WorkID] {
+        let (records, dependencies) = chain.makeRecords(uniqueName: uniqueName, at: t0)
+        try await store.insert(records, dependencies: dependencies)
+        return records.map(\.id)
+    }
+
+    private func state(_ id: WorkID, in store: WorkStore) async throws -> WorkState? {
+        try await store.record(id)?.state
+    }
+
+    /// Runs `id` to success with `output`.
+    private func succeed(_ id: WorkID, output: WorkData? = nil, in store: WorkStore, at time: Date = at(10)) async throws {
+        try await store.transition(id, on: .start, at: time)
+        try await store.transition(id, on: .succeed, at: time) { $0.output = output }
+    }
+
+    @Test func successUnblocksTheNextStageWithItsOutput() async throws {
+        let store = try WorkStore()
+        let b = WorkRequest(workerName: "b", initialDelay: .seconds(5))
+        let ids = try await insert(WorkChain(makeRecord().request).then(b), into: store)
+        #expect(try await store.prerequisites(of: ids[1]) == [ids[0]])
+        #expect(try await store.dependents(of: ids[0]) == [ids[1]])
+
+        try await succeed(ids[0], output: try WorkData("compressed"), in: store)
+
+        let next = try #require(try await store.record(ids[1]))
+        #expect(next.state == .enqueued)
+        #expect(try next.input.decode(String.self) == "compressed")
+        #expect(next.nextRunAt == at(15))   // its own initial delay, from when it was unblocked
+        #expect(try await store.history(for: ids[1]).map(\.event) == [.unblock])
+    }
+
+    @Test func fanInWaitsForEveryPrerequisite() async throws {
+        let store = try WorkStore()
+        let ids = try await insert(WorkChain([makeRecord().request, makeRecord().request]).then(makeRecord().request), into: store)
+
+        try await succeed(ids[1], output: try WorkData(2), in: store)
+        #expect(try await state(ids[2], in: store) == .blocked)
+        try await succeed(ids[0], output: try WorkData(1), in: store)
+
+        let joined = try #require(try await store.record(ids[2]))
+        #expect(joined.state == .enqueued)
+        #expect(try joined.input.decode([Int].self) == [1, 2])   // stage order, not finish order
+    }
+
+    @Test func failureFailsEverythingAfterIt() async throws {
+        let store = try WorkStore()
+        let ids = try await insert(WorkChain(makeRecord().request).then(makeRecord().request).then(makeRecord().request), into: store)
+        try await store.transition(ids[0], on: .start, at: t0)
+        try await store.transition(ids[0], on: .fail, at: at(3))
+
+        #expect(try await state(ids[1], in: store) == .failed)
+        #expect(try await state(ids[2], in: store) == .failed)
+        #expect(try await store.record(ids[2])?.finishedAt == at(3))
+    }
+
+    @Test func failureInOneBranchFailsTheJoinStraightAway() async throws {
+        let store = try WorkStore()
+        let ids = try await insert(WorkChain([makeRecord().request, makeRecord().request]).then(makeRecord().request), into: store)
+        try await store.transition(ids[1], on: .start, at: t0)   // still running
+        try await store.transition(ids[0], on: .fail, at: t0)
+        #expect(try await state(ids[2], in: store) == .failed)
+        #expect(try await state(ids[1], in: store) == .running)
+    }
+
+    @Test func runDependentsPolicyRunsAfterFailure() async throws {
+        let store = try WorkStore()
+        let ids = try await insert(
+            WorkChain([makeRecord().request, makeRecord().request]).then(makeRecord().request).onFailure(.runDependents),
+            into: store
+        )
+        try await store.transition(ids[0], on: .fail, at: t0)
+        #expect(try await state(ids[2], in: store) == .blocked)
+        try await succeed(ids[1], output: try WorkData(7), in: store)
+
+        let next = try #require(try await store.record(ids[2]))
+        #expect(next.state == .enqueued)
+        #expect(try next.input.decode([Int].self) == [7])
+    }
+
+    @Test func cancellationCascadesEvenWithRunDependents() async throws {
+        let store = try WorkStore()
+        let ids = try await insert(
+            WorkChain(makeRecord().request).then([makeRecord().request, makeRecord().request]).then(makeRecord().request)
+                .onFailure(.runDependents),
+            into: store
+        )
+        try await store.transition(ids[0], on: .cancel, at: t0)
+        for id in ids {
+            #expect(try await state(id, in: store) == .cancelled)
+        }
+    }
+
+    // MARK: Unique work
+
+    @Test func uniqueKeepLeavesExistingWorkAlone() async throws {
+        let store = try WorkStore()
+        let first = WorkChain(makeRecord().request).makeRecords(uniqueName: "sync", at: t0)
+        #expect(try await store.insertUnique(first.records, dependencies: [], name: "sync", policy: .keep, at: t0).outcome == .enqueued)
+
+        let second = WorkChain(makeRecord().request).makeRecords(uniqueName: "sync", at: t0)
+        let result = try await store.insertUnique(second.records, dependencies: [], name: "sync", policy: .keep, at: t0)
+        #expect(result.outcome == .kept)
+        #expect(try await store.records(uniqueName: "sync").map(\.id) == [first.records[0].id])
+
+        // Once the existing work has finished, the name is free again.
+        try await succeed(first.records[0].id, in: store)
+        #expect(try await store.insertUnique(second.records, dependencies: [], name: "sync", policy: .keep, at: t0).outcome == .enqueued)
+    }
+
+    @Test func uniqueReplaceCancelsTheWholeExistingChain() async throws {
+        let store = try WorkStore()
+        let old = try await insert(WorkChain(makeRecord().request).then(makeRecord().request), into: store, uniqueName: "sync")
+        try await store.transition(old[0], on: .start, at: t0)
+
+        let new = WorkChain(makeRecord().request).makeRecords(uniqueName: "sync", at: at(1))
+        let result = try await store.insertUnique(new.records, dependencies: [], name: "sync", policy: .replace, at: at(1))
+
+        #expect(result.outcome == .replaced)
+        #expect(result.cancelled == [old[0]])   // the blocked one was cancelled by the cascade
+        #expect(try await state(old[0], in: store) == .cancelled)
+        #expect(try await state(old[1], in: store) == .cancelled)
+        #expect(try await state(new.records[0].id, in: store) == .enqueued)
+    }
+
+    @Test func uniqueAppendWaitsForTheExistingLeaves() async throws {
+        let store = try WorkStore()
+        let old = try await insert(WorkChain(makeRecord().request).then([makeRecord().request, makeRecord().request]), into: store, uniqueName: "sync")
+        try await succeed(old[0], in: store)
+        try await succeed(old[1], output: try WorkData("b"), in: store)   // finished: not a leaf any more
+
+        let new = WorkChain(makeRecord().request).then(makeRecord().request).makeRecords(uniqueName: "sync", at: at(20))
+        let result = try await store.insertUnique(new.records, dependencies: new.dependencies, name: "sync", policy: .append, at: at(20))
+        let ids = new.records.map(\.id)
+
+        #expect(result.outcome == .appended)
+        #expect(try await state(ids[0], in: store) == .blocked)
+        #expect(try await store.prerequisites(of: ids[0]) == [old[2]])
+        #expect(try await store.prerequisites(of: ids[1]) == [ids[0]])
+
+        try await succeed(old[2], output: try WorkData("c"), in: store, at: at(30))
+        let next = try #require(try await store.record(ids[0]))
+        #expect(next.state == .enqueued)
+        #expect(try next.input.decode(String.self) == "c")
+    }
+
+    @Test func uniqueAppendWithNothingUnfinishedJustEnqueues() async throws {
+        let store = try WorkStore()
+        let new = WorkChain(makeRecord().request).makeRecords(uniqueName: "sync", at: t0)
+        #expect(try await store.insertUnique(new.records, dependencies: [], name: "sync", policy: .append, at: t0).outcome == .enqueued)
+        #expect(try await state(new.records[0].id, in: store) == .enqueued)
+    }
+
+    @Test func uniqueAppendAfterPeriodicWorkIsRejected() async throws {
+        let store = try WorkStore()
+        let periodic = WorkRecord(request: .periodic(workerName: "sync", interval: .seconds(3600)), uniqueName: "sync", enqueuedAt: t0)
+        try await store.insert(periodic)
+
+        let new = WorkChain(makeRecord().request).makeRecords(uniqueName: "sync", at: t0)
+        await #expect(throws: ErrandError.cannotAppendToPeriodicWork("sync")) {
+            try await store.insertUnique(new.records, dependencies: [], name: "sync", policy: .append, at: t0)
+        }
+        #expect(try await store.record(new.records[0].id) == nil)
+    }
+
+    @Test func pruneKeepsFinishedPrerequisitesOfUnfinishedWork() async throws {
+        let store = try WorkStore()
+        let ids = try await insert(WorkChain([makeRecord().request, makeRecord().request]).then(makeRecord().request), into: store)
+        try await succeed(ids[0], output: try WorkData(1), in: store, at: at(1))
+
+        #expect(try await store.prune(finishedBefore: at(100)) == 0)   // the join still needs its output
+
+        try await succeed(ids[1], output: try WorkData(2), in: store, at: at(2))
+        #expect(try await store.record(ids[2])?.input.decode([Int].self) == [1, 2])
+        try await succeed(ids[2], in: store, at: at(3))
+        #expect(try await store.prune(finishedBefore: at(100)) == 3)
+    }
+}
