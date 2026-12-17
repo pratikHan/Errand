@@ -36,3 +36,19 @@ jobs:
             -scheme Errand-Package \
             -destination "generic/platform=${{ matrix.platform }}" \
             SWIFT_TREAT_WARNINGS_AS_ERRORS=YES
+
+  ios-tests:
+    name: Test (iOS Simulator)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pick a simulator
+        run: |
+          udid=$(xcrun simctl list devices available -j | python3 -c "
+          import json, sys
+          devices = json.load(sys.stdin)['devices']
+          print(next(d['udid'] for runtime, ds in devices.items() if 'iOS' in runtime for d in ds if 'iPhone' in d['name']))
+          ")
+          echo "SIMULATOR_UDID=$udid" >> "$GITHUB_ENV"
+      - name: Test
+        run: xcodebuild test -scheme Errand-Package -destination "id=$SIMULATOR_UDID"
