@@ -29,6 +29,7 @@ enum SQLiteValue {
 final class SQLiteConnection {
     private let handle: OpaquePointer
     private var statements: [String: SQLiteStatement] = [:]
+    private var isClosed = false
 
     /// Opens or creates the database at `path`. Pass `":memory:"` for a private in-memory database.
     init(path: String) throws(SQLiteError) {
@@ -46,17 +47,26 @@ final class SQLiteConnection {
     }
 
     deinit {
+        close()
+    }
+
+    /// Closes the connection. Every later call throws `SQLITE_MISUSE`.
+    func close() {
+        guard !isClosed else { return }
+        isClosed = true
         statements.removeAll()
         sqlite3_close_v2(handle)
     }
 
     /// Runs one or more statements that take no parameters.
     func execute(_ sql: String) throws(SQLiteError) {
+        try checkOpen()
         try check(sqlite3_exec(handle, sql, nil, nil, nil))
     }
 
     /// Returns a prepared statement for `sql`, reusing a cached one when possible.
     func prepare(_ sql: String) throws(SQLiteError) -> SQLiteStatement {
+        try checkOpen()
         if let cached = statements[sql] {
             cached.reset()
             return cached
@@ -80,6 +90,10 @@ final class SQLiteConnection {
             try? execute("ROLLBACK")
             throw error
         }
+    }
+
+    private func checkOpen() throws(SQLiteError) {
+        guard !isClosed else { throw SQLiteError(code: SQLITE_MISUSE, message: "database is closed") }
     }
 
     fileprivate func check(_ code: Int32) throws(SQLiteError) {

@@ -22,28 +22,6 @@ private struct Unencodable: Encodable, Sendable {
     }
 }
 
-/// Lets a test wait until a worker reaches a point, then release it.
-private final class Signal: Sendable {
-    private let stream: AsyncStream<Void>
-    private let continuation: AsyncStream<Void>.Continuation
-
-    init() {
-        (stream, continuation) = AsyncStream.makeStream()
-    }
-
-    func fire() { continuation.yield() }
-
-    func wait() async {
-        var iterator = stream.makeAsyncIterator()
-        _ = await iterator.next()
-    }
-}
-
-/// Waits until cancelled. Throws `CancellationError`.
-private func sleepUntilCancelled() async throws {
-    try await Task.sleep(for: .seconds(3600))
-}
-
 private let noJitter = BackoffPolicy.exponential(initialDelay: .seconds(10), jitter: 0)
 
 private struct Harness {
@@ -408,34 +386,6 @@ private struct Harness {
     }
 }
 
-/// A value shared between a test and its worker.
-private actor Box<Value: Sendable> {
-    var value: Value?
-
-    init(_ value: Value? = nil) {
-        self.value = value
-    }
-
-    func set(_ newValue: Value) { value = newValue }
-}
-
-extension Box where Value == Int {
-    func increment() { value = (value ?? 0) + 1 }
-}
-
-extension Box {
-    func popFirst<Element>() -> Element? where Value == [Element] {
-        guard var array = value, !array.isEmpty else { return nil }
-        let first = array.removeFirst()
-        value = array
-        return first
-    }
-
-    func append<Element>(_ element: Element) where Value == [Element] {
-        value = (value ?? []) + [element]
-    }
-}
-
 /// Tracks how many workers run at once.
 private actor Gauge {
     private(set) var current = 0
@@ -447,4 +397,67 @@ private actor Gauge {
     }
 
     func leave() { current -= 1 }
+}
+
+extension WorkExecutorTests {
+    // MARK: Windows and termination
+
+    @Test func expiringAWindowOnlyStopsItsOwnWork() async throws {
+        let started = Signal()
+        let harness = try Harness { _ in
+            started.fire()
+            try await sleepUntilCancelled()
+            return .success
+        }
+        let first = try await harness.enqueue()
+        let second = try await harness.enqueue()
+        let windowA = WorkWindow()
+        let windowB = WorkWindow()
+
+        let runA = Task { try await harness.executor.runDueWork(maxConcurrent: 1, in: windowA) }
+        await started.wait()
+        let runB = Task { try await harness.executor.runDueWork(maxConcurrent: 1, in: windowB) }
+        await started.wait()
+
+        #expect(try await harness.executor.expire(windowA) == [first])
+        #expect(try await runA.value == [first: .expired])
+        #expect(windowA.isClosed)
+        #expect(await harness.executor.runningIDs == [second])
+        #expect(try await harness.record(second).state == .running)
+
+        #expect(try await harness.executor.expire(windowB) == [second])
+        #expect(try await runB.value == [second: .expired])
+    }
+
+    @Test func closedWindowStartsNothing() async throws {
+        let harness = try Harness { _ in .success }
+        let id = try await harness.enqueue()
+        let window = WorkWindow()
+        window.close()
+
+        #expect(try await harness.executor.runDueWork(in: window).isEmpty)
+        #expect(try await harness.record(id).state == .enqueued)
+    }
+
+    @Test func terminateAbandonsRunningWorkWithoutSaving() async throws {
+        let started = Signal()
+        let harness = try Harness { _ in
+            started.fire()
+            try? await sleepUntilCancelled()
+            return .success   // a late result from a killed app must not be saved
+        }
+        let id = try await harness.enqueue()
+        let other = try await harness.enqueue()
+
+        let run = Task { try await harness.executor.execute(id) }
+        await started.wait()
+        await harness.executor.terminate()
+
+        #expect(try await run.value == .abandoned)
+        #expect(try await harness.record(id).state == .running)
+        #expect(try await harness.executor.execute(other) == .abandoned)
+        #expect(try await harness.executor.runDueWork().isEmpty)
+        #expect(try await harness.record(other).state == .enqueued)
+        #expect(try await harness.store.recoverInterruptedWork(at: harness.clock.now) == [id])
+    }
 }

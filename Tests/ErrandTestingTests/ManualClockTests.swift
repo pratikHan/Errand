@@ -23,3 +23,35 @@ import ErrandTesting
         #expect(clock.now == Date(timeIntervalSinceReferenceDate: 1_000))
     }
 }
+
+extension ManualClockTests {
+    @Test func waitResumesOnceTheClockReachesTheDeadline() async {
+        let start = Date(timeIntervalSinceReferenceDate: 0)
+        let clock = ManualClock(now: start)
+        let deadline = start.addingTimeInterval(10)
+        let waiter = Task {
+            await clock.wait(until: deadline)
+            return clock.now
+        }
+        // Keep advancing in small steps until the waiter has resumed.
+        while clock.now < deadline {
+            await Task.yield()
+            clock.advance(by: .seconds(1))
+        }
+        #expect(await waiter.value >= deadline)
+    }
+
+    @Test func waitReturnsAtOnceWhenTheDeadlineHasPassed() async {
+        let clock = ManualClock(now: Date(timeIntervalSinceReferenceDate: 100))
+        await clock.wait(until: Date(timeIntervalSinceReferenceDate: 100))
+        await clock.wait(until: Date(timeIntervalSinceReferenceDate: 50))
+    }
+
+    @Test func cancellingAWaitResumesIt() async {
+        let clock = ManualClock(now: Date(timeIntervalSinceReferenceDate: 0))
+        let waiter = Task { await clock.wait(until: .distantFuture) }
+        waiter.cancel()
+        await waiter.value
+        #expect(clock.now == Date(timeIntervalSinceReferenceDate: 0))
+    }
+}

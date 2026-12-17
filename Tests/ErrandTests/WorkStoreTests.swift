@@ -346,3 +346,57 @@ private final class TemporaryDirectory {
         #expect(elapsed < .milliseconds(50), "recovery took \(elapsed)")
     }
 }
+
+extension WorkStoreTests {
+    // MARK: Scheduling summary and closing
+
+    @Test func pendingSummaryIsNilWhenNothingWaits() async throws {
+        let store = try WorkStore()
+        #expect(try await store.pendingWorkSummary() == nil)
+        try await store.insert(makeRecord(isBlocked: true))
+        #expect(try await store.pendingWorkSummary() == nil)
+    }
+
+    @Test func pendingSummaryCombinesWaitingWork() async throws {
+        let store = try WorkStore()
+        let both: Constraints = [.network(.connected), .requiresCharging]
+        try await store.insert([
+            WorkRecord(request: WorkRequest(workerName: "a", constraints: both, initialDelay: .seconds(60)), enqueuedAt: t0),
+            WorkRecord(request: WorkRequest(workerName: "b", constraints: [.network(.unmetered)], initialDelay: .seconds(30)), enqueuedAt: t0),
+        ])
+        #expect(try await store.pendingWorkSummary() == PendingWorkSummary(
+            earliestNextRunAt: at(30), allRequireNetwork: true, allRequireExternalPower: false
+        ))
+
+        try await store.insert(makeRecord(initialDelay: .seconds(90)))
+        #expect(try await store.pendingWorkSummary() == PendingWorkSummary(
+            earliestNextRunAt: at(30), allRequireNetwork: false, allRequireExternalPower: false
+        ))
+    }
+
+    @Test func pendingSummaryIgnoresWorkThatIsNotEnqueued() async throws {
+        let store = try WorkStore()
+        let running = makeRecord()
+        try await store.insert([running, WorkRecord(request: WorkRequest(workerName: "w", constraints: [.requiresCharging]), enqueuedAt: at(5))])
+        try await store.transition(running.id, on: .start, at: t0)
+        #expect(try await store.pendingWorkSummary() == PendingWorkSummary(
+            earliestNextRunAt: at(5), allRequireNetwork: false, allRequireExternalPower: true
+        ))
+    }
+
+    @Test func closedStoreRejectsEveryCall() async throws {
+        let directory = TemporaryDirectory()
+        let store = try WorkStore(url: directory.storeURL)
+        let record = makeRecord()
+        try await store.insert(record)
+        await store.close()
+        await store.close()
+
+        await #expect(throws: SQLiteError.self) { try await store.record(record.id) }
+        await #expect(throws: SQLiteError.self) { try await store.transition(record.id, on: .start, at: t0) }
+
+        // Nothing was lost: a new connection sees the saved record.
+        let reopened = try WorkStore(url: directory.storeURL)
+        #expect(try await reopened.record(record.id)?.state == .enqueued)
+    }
+}

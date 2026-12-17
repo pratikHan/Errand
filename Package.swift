@@ -18,7 +18,7 @@ let package = Package(
         .target(name: "Errand"),
         .target(name: "ErrandTesting", dependencies: ["Errand"]),
         .testTarget(name: "ErrandTests", dependencies: ["Errand", "ErrandTesting"]),
-        .testTarget(name: "ErrandTestingTests", dependencies: ["ErrandTesting"]),
+        .testTarget(name: "ErrandTestingTests", dependencies: ["Errand", "ErrandTesting"]),
     ],
     swiftLanguageModes: [.v6]
 )

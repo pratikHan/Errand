@@ -59,8 +59,9 @@ package actor WorkStore {
     package func insert(_ records: [WorkRecord]) throws {
         let insertWork = try db.prepare("""
             INSERT INTO work (id, state, unique_name, request, run_attempt_count, progress, output,
-                              enqueued_at, next_run_at, updated_at, finished_at, retry_count)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                              enqueued_at, next_run_at, updated_at, finished_at, retry_count,
+                              requires_network, requires_power)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """)
         let insertTag = try db.prepare("INSERT INTO work_tag (work_id, tag) VALUES (?, ?)")
         try db.transaction {
@@ -77,7 +78,9 @@ package actor WorkStore {
                     .optionalDate(record.nextRunAt),
                     .date(record.updatedAt),
                     .optionalDate(record.finishedAt),
-                    .integer(Int64(record.retryCount))
+                    .integer(Int64(record.retryCount)),
+                    .bool(record.request.constraints.requiresNetworkConnectivity),
+                    .bool(record.request.constraints.requiresExternalPower)
                 )
                 for tag in record.request.tags {
                     try insertTag.run(.text(record.id.description), .text(tag))
@@ -216,6 +219,22 @@ package actor WorkStore {
             .first ?? nil
     }
 
+    /// A summary of the `enqueued` records for planning background requests,
+    /// or `nil` if nothing is waiting.
+    package func pendingWorkSummary() throws -> PendingWorkSummary? {
+        try db.prepare("""
+            SELECT MIN(next_run_at), MIN(requires_network), MIN(requires_power) FROM work WHERE state = ?
+            """)
+            .query(.text(WorkState.enqueued.rawValue)) { row in
+                row.isNull(0) ? nil : PendingWorkSummary(
+                    earliestNextRunAt: Date(timeIntervalSinceReferenceDate: row.real(0)),
+                    allRequireNetwork: row.integer(1) != 0,
+                    allRequireExternalPower: row.integer(2) != 0
+                )
+            }
+            .first ?? nil
+    }
+
     /// How many records there are, optionally only those in `state`.
     package func count(in state: WorkState? = nil) throws -> Int {
         let counts = if let state {
@@ -236,6 +255,11 @@ package actor WorkStore {
                 else { throw WorkStoreError.corruptRecord(id: id.description, reason: "unknown event or state in history") }
                 return WorkTransition(event: event, from: from, to: to, at: Date(timeIntervalSinceReferenceDate: row.real(3)))
             }
+    }
+
+    /// Closes the database, as if the app had been killed. Every later call throws.
+    package func close() {
+        db.close()
     }
 
     // MARK: Private
@@ -347,7 +371,9 @@ package actor WorkStore {
             next_run_at       REAL,
             updated_at        REAL NOT NULL,
             finished_at       REAL,
-            retry_count       INTEGER NOT NULL
+            retry_count       INTEGER NOT NULL,
+            requires_network  INTEGER NOT NULL,
+            requires_power    INTEGER NOT NULL
         );
         CREATE INDEX work_state_next_run ON work (state, next_run_at);
         CREATE INDEX work_unique_name ON work (unique_name) WHERE unique_name IS NOT NULL;
@@ -393,6 +419,10 @@ private extension SQLiteValue {
 
     static func optionalDate(_ date: Date?) -> SQLiteValue {
         date.map(SQLiteValue.date) ?? .null
+    }
+
+    static func bool(_ value: Bool) -> SQLiteValue {
+        .integer(value ? 1 : 0)
     }
 
     static func optionalText(_ text: String?) -> SQLiteValue {

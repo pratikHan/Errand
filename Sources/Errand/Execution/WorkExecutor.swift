@@ -28,17 +28,24 @@ package actor WorkExecutor {
         case notRunnable(WorkState)
         /// The work is already running in this executor.
         case alreadyRunning
+        /// The executor was terminated mid-run, as if the app had been killed. Nothing more was saved,
+        /// so the work is still `running` on disk until the next launch recovers it.
+        case abandoned
     }
 
     private enum StopReason {
         case expired
         case cancelled
+        case terminated
     }
 
     private struct ActiveRun {
         let token: UUID
         let task: Task<WorkResult, any Error>
+        let window: WorkWindow?
         var stopReason: StopReason?
+        /// Saves the `.expire` transition; the run waits for it so the store is current when it returns.
+        var expiryWrite: Task<Void, any Error>?
     }
 
     private let store: WorkStore
@@ -54,6 +61,8 @@ package actor WorkExecutor {
     private var cancelledWhileStarting: Set<WorkID> = []
     /// Incremented by ``expireRunningWork()`` so in-flight calls notice the window has closed.
     private var generation = 0
+    /// Set by ``terminate()``; nothing more is started or saved.
+    private var isTerminated = false
 
     /// Creates an executor.
     package init(
@@ -75,11 +84,12 @@ package actor WorkExecutor {
     ///
     /// - Throws: ``WorkStoreError/notFound(_:)``, or a store error if saving fails.
     package func execute(_ id: WorkID) async throws -> Outcome {
-        try await execute(id, generation: generation)
+        try await execute(id, generation: generation, window: nil)
     }
 
-    /// Runs work as part of the background window identified by `startGeneration`.
-    private func execute(_ id: WorkID, generation startGeneration: Int) async throws -> Outcome {
+    /// Runs work in `window`, as part of the run identified by `startGeneration`.
+    private func execute(_ id: WorkID, generation startGeneration: Int, window: WorkWindow?) async throws -> Outcome {
+        guard !isTerminated else { return .abandoned }
         // Claim before the first `await`: actor methods can interleave at suspension points.
         guard claimed.insert(id).inserted else { return .alreadyRunning }
         defer {
@@ -110,11 +120,14 @@ package actor WorkExecutor {
             return .failed
         }
 
+        // Terminated while the start was being saved: leave the work `running` for recovery.
+        guard !isTerminated else { return .abandoned }
+
         // `cancel(_:)` ran while the start was being saved; it has already marked the work cancelled.
         guard !cancelledWhileStarting.contains(id) else { return .cancelled }
 
         // The background window closed while this run was starting.
-        guard generation == startGeneration else {
+        guard generation == startGeneration, window?.isClosed != true else {
             try await store.transition(id, on: .expire, at: clock.now)
             return .expired
         }
@@ -130,27 +143,30 @@ package actor WorkExecutor {
             try await saveCheckpoint(progress, for: id, token: token)
         }
         let task = Task { try await worker.run(context) }
-        runs[id] = ActiveRun(token: token, task: task, stopReason: nil)
+        runs[id] = ActiveRun(token: token, task: task, window: window, stopReason: nil, expiryWrite: nil)
 
         let result = await task.result
-        let stopReason = runs.removeValue(forKey: id)?.stopReason
+        let run = runs.removeValue(forKey: id)
 
-        switch stopReason {
+        switch run?.stopReason {
         // The store was updated when the run was stopped; this run's result is discarded.
-        case .expired: return .expired
+        case .expired:
+            try await run?.expiryWrite?.value
+            return .expired
         case .cancelled: return .cancelled
+        case .terminated: return .abandoned
         case nil: return try await apply(result, to: started)
         }
     }
 
     /// Runs all due work, at most `maxConcurrent` at a time, until nothing more is due.
     ///
-    /// Each piece of work runs at most once per call. Stops starting new work after
-    /// ``expireRunningWork()`` is called.
+    /// Each piece of work runs at most once per call. Stops starting new work once `window` closes
+    /// or ``expireRunningWork()`` is called.
     ///
     /// - Returns: The outcome for each piece of work that was tried.
     @discardableResult
-    package func runDueWork(maxConcurrent: Int = 4) async throws -> [WorkID: Outcome] {
+    package func runDueWork(maxConcurrent: Int = 4, in window: WorkWindow? = nil) async throws -> [WorkID: Outcome] {
         let maxConcurrent = max(maxConcurrent, 1)
         let startGeneration = generation
         var attempted: Set<WorkID> = []
@@ -159,14 +175,14 @@ package actor WorkExecutor {
         try await withThrowingTaskGroup(of: (WorkID, Outcome).self) { group in
             var inFlight = 0
             while true {
-                if generation == startGeneration, inFlight < maxConcurrent {
+                if !isTerminated, generation == startGeneration, window?.isClosed != true, inFlight < maxConcurrent {
                     let due = try await store.dueRecords(at: clock.now, limit: maxConcurrent + attempted.count + claimed.count)
                     let skip = attempted.union(claimed)
                     let next = due.map(\.id).filter { !skip.contains($0) }
                     for id in next.prefix(maxConcurrent - inFlight) {
                         attempted.insert(id)
                         inFlight += 1
-                        group.addTask { (id, try await self.execute(id, generation: startGeneration)) }
+                        group.addTask { (id, try await self.execute(id, generation: startGeneration, window: window)) }
                     }
                 }
                 guard inFlight > 0, let (id, outcome) = try await group.next() else { break }
@@ -186,16 +202,29 @@ package actor WorkExecutor {
     @discardableResult
     package func expireRunningWork() async throws -> [WorkID] {
         generation += 1
-        let stopping = runs.filter { $0.value.stopReason == nil }
-        for (id, run) in stopping {
-            runs[id]?.stopReason = .expired
+        return try await expireRuns { _ in true }
+    }
+
+    /// Closes `window` and stops the work running in it, like ``expireRunningWork()``.
+    /// Work running in other windows carries on.
+    ///
+    /// - Returns: The IDs of the work that was stopped.
+    @discardableResult
+    package func expire(_ window: WorkWindow) async throws -> [WorkID] {
+        window.close()
+        return try await expireRuns { $0.window === window }
+    }
+
+    /// Stops everything as if the app had been killed: workers are cancelled and nothing more is saved.
+    ///
+    /// Running work stays `running` on disk, and the next launch's recovery puts it back in the queue.
+    package func terminate() {
+        isTerminated = true
+        generation += 1
+        for (id, run) in runs where run.stopReason == nil {
+            runs[id]?.stopReason = .terminated
             run.task.cancel()
         }
-        let now = clock.now
-        for id in stopping.keys {
-            try await store.transition(id, on: .expire, at: now)
-        }
-        return Array(stopping.keys)
     }
 
     /// Cancels work. If it's running, its worker is cancelled too.
@@ -219,6 +248,24 @@ package actor WorkExecutor {
     }
 
     // MARK: Private
+
+    private func expireRuns(where matches: (ActiveRun) -> Bool) async throws -> [WorkID] {
+        guard !isTerminated else { return [] }
+        let stopping = runs.filter { $0.value.stopReason == nil && matches($0.value) }
+        let ids = Array(stopping.keys)
+        let write = Task { [store, now = clock.now] in
+            for id in ids {
+                try await store.transition(id, on: .expire, at: now)
+            }
+        }
+        for (id, run) in stopping {
+            runs[id]?.stopReason = .expired
+            runs[id]?.expiryWrite = write
+            run.task.cancel()
+        }
+        try await write.value
+        return ids
+    }
 
     private func saveCheckpoint(_ progress: WorkData, for id: WorkID, token: UUID) async throws {
         // Ignore checkpoints from a run that has already been replaced.

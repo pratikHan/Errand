@@ -1,0 +1,355 @@
+import Foundation
+import Testing
+@testable import Errand
+import ErrandTesting
+
+/// Processes items 0..<10, checkpointing after each. Each item takes 10 seconds on the clock.
+/// When `stall` says so, an item never finishes on its own, like real work cut off by the system.
+private struct ItemsWorker: Worker {
+    static let name = "items"
+    let clock: ManualClock
+    let processed: Box<[Int]>
+    let stall: @Sendable (_ item: Int, _ attempt: Int) -> Bool
+
+    func run(_ context: WorkContext) async throws -> WorkResult {
+        let resumeFrom = context.lastCheckpoint(Int.self) ?? 0
+        for item in resumeFrom..<10 {
+            clock.advance(by: .seconds(10))
+            if stall(item, context.runAttemptCount) { try await sleepUntilCancelled() }
+            await processed.append(item)
+            try await context.checkpoint(item + 1)
+        }
+        return .success(10)
+    }
+}
+
+/// A worker whose behavior each test supplies.
+private struct ScriptedWorker: Worker {
+    static let name = "scripted"
+    let body: @Sendable (WorkContext) async throws -> WorkResult
+
+    func run(_ context: WorkContext) async throws -> WorkResult {
+        try await body(context)
+    }
+}
+
+/// One simulated device: a clock, a scheduler and a store that survive app relaunches.
+private final class Device: Sendable {
+    let clock = ManualClock()
+    let scheduler: SimulatedScheduler
+    let store = TemporaryStore()
+
+    init() {
+        scheduler = SimulatedScheduler(clock: clock)
+    }
+
+    deinit {
+        store.remove()
+    }
+
+    /// Launches the app: a new `Errand` on the same store, with its tasks registered.
+    func launch(maxConcurrentWork: Int = 4, _ register: (inout WorkerRegistry) throws -> Void) throws -> Errand {
+        var workers = WorkerRegistry()
+        try register(&workers)
+        let errand = try Errand(
+            storeURL: store.url, workers: workers, backend: scheduler, clock: clock, maxConcurrentWork: maxConcurrentWork
+        )
+        errand.registerBackgroundTasks()
+        return errand
+    }
+
+    func launch(
+        maxConcurrentWork: Int = 4,
+        _ body: @escaping @Sendable (WorkContext) async throws -> WorkResult
+    ) throws -> Errand {
+        try launch(maxConcurrentWork: maxConcurrentWork) { try $0.register { ScriptedWorker(body: body) } }
+    }
+}
+
+private let noJitter = BackoffPolicy.exponential(initialDelay: .seconds(10), jitter: 0)
+
+@Suite(.timeLimit(.minutes(1))) struct ErrandLifecycleTests {
+    // MARK: Requests
+
+    @Test func enqueueAsksForBothWindows() async throws {
+        let device = Device()
+        let errand = try device.launch { _ in .success }
+        let request = WorkRequest(ScriptedWorker.self, constraints: [.network(.connected)], initialDelay: .seconds(60))
+        try await errand.enqueue(request)
+
+        let due = device.clock.now.addingTimeInterval(60)
+        #expect(device.scheduler.pendingRequests == [
+            .refresh: BackgroundTaskRequest(kind: .refresh, earliestBeginDate: due),
+            .processing: BackgroundTaskRequest(kind: .processing, earliestBeginDate: due, requiresNetworkConnectivity: true),
+        ])
+        #expect(try await errand.info(for: request.id)?.state == .enqueued)
+    }
+
+    @Test func cancellingEverythingWithdrawsRequests() async throws {
+        let device = Device()
+        let errand = try device.launch { _ in .success }
+        try await errand.enqueue([
+            WorkRequest(ScriptedWorker.self, tags: ["photos"]),
+            WorkRequest(ScriptedWorker.self, tags: ["photos"]),
+            WorkRequest(ScriptedWorker.self),
+        ])
+
+        #expect(try await errand.cancelAll(taggedWith: "photos") == 2)
+        #expect(device.scheduler.pendingRequests.count == 2)
+        #expect(try await errand.cancelAll() == 1)
+        #expect(try await errand.cancelAll() == 0)
+        #expect(device.scheduler.pendingRequests.isEmpty)
+        #expect(try await errand.allInfos().allSatisfy { $0.state == .cancelled })
+    }
+
+    @Test func enqueueRejectsUnknownWorkers() async throws {
+        let device = Device()
+        let errand = try device.launch { _ in .success }
+        await #expect(throws: ErrandError.unknownWorker("missing")) {
+            try await errand.enqueue([WorkRequest(ScriptedWorker.self), WorkRequest(workerName: "missing")])
+        }
+        #expect(try await errand.allInfos().isEmpty)
+        let missing = WorkID()
+        await #expect(throws: ErrandError.notFound(missing)) { try await errand.cancel(missing) }
+    }
+
+    // MARK: Windows
+
+    @Test func windowRunsDueWorkThenStopsAsking() async throws {
+        let device = Device()
+        let errand = try device.launch { .success(try $0.input(Int.self) * 2) }
+        let id = try await errand.enqueue(WorkRequest(ScriptedWorker.self, input: 21))
+
+        let report = try await device.scheduler.runBackgroundTask(.refresh)
+
+        #expect(report == .init(kind: .refresh, wasExpired: false, completion: .completed(success: true)))
+        let info = try #require(try await errand.info(for: id))
+        #expect(info.state == .succeeded)
+        #expect(try info.output?.decode(Int.self) == 42)
+        #expect(device.scheduler.pendingRequests.isEmpty)
+    }
+
+    @Test func windowsWaitForEarliestBeginDate() async throws {
+        let device = Device()
+        let errand = try device.launch { _ in .success }
+        let id = try await errand.enqueue(WorkRequest(ScriptedWorker.self, initialDelay: .seconds(60)))
+        let due = device.clock.now.addingTimeInterval(60)
+
+        await #expect(throws: SimulatedSchedulerError.tooEarly(earliestBeginDate: due)) {
+            try await device.scheduler.runBackgroundTask(.refresh)
+        }
+        // Like the LLDB launch command: the window starts, but the work isn't due so nothing runs.
+        try await device.scheduler.runBackgroundTask(.refresh, ignoringEarliestBeginDate: true)
+        #expect(try await errand.info(for: id)?.state == .enqueued)
+        #expect(device.scheduler.pendingRequests[.refresh]?.earliestBeginDate == due)
+
+        device.clock.advance(by: .seconds(60))
+        try await device.scheduler.runBackgroundTask(.refresh)
+        #expect(try await errand.info(for: id)?.state == .succeeded)
+    }
+
+    @Test func retryAsksForTheNextWindowAtTheBackoffTime() async throws {
+        let device = Device()
+        let errand = try device.launch { $0.runAttemptCount < 2 ? .retry : .success }
+        let id = try await errand.enqueue(WorkRequest(ScriptedWorker.self, backoff: noJitter))
+
+        try await device.scheduler.runBackgroundTask(.refresh)
+        let retryAt = device.clock.now.addingTimeInterval(10)
+        #expect(try await errand.info(for: id)?.state == .enqueued)
+        #expect(device.scheduler.pendingRequests[.refresh]?.earliestBeginDate == retryAt)
+
+        device.clock.advance(by: .seconds(10))
+        try await device.scheduler.runBackgroundTask(.refresh)
+        #expect(try await errand.info(for: id)?.state == .succeeded)
+    }
+
+    @Test func processingWindowsWaitForTheDeviceToMeetTheirNeeds() async throws {
+        let device = Device()
+        let errand = try device.launch { _ in .success }
+        let id = try await errand.enqueue(
+            WorkRequest(ScriptedWorker.self, constraints: [.network(.connected), .requiresCharging])
+        )
+
+        device.scheduler.deviceConditions = DeviceConditions(network: .offline, isCharging: true)
+        await #expect(throws: SimulatedSchedulerError.networkUnavailable) {
+            try await device.scheduler.runBackgroundTask(.processing)
+        }
+        device.scheduler.deviceConditions = DeviceConditions(network: .metered, isCharging: false)
+        await #expect(throws: SimulatedSchedulerError.notCharging) {
+            try await device.scheduler.runBackgroundTask(.processing)
+        }
+        device.scheduler.deviceConditions = DeviceConditions(network: .metered, isCharging: true)
+        try await device.scheduler.runBackgroundTask(.processing)
+        #expect(try await errand.info(for: id)?.state == .succeeded)
+    }
+
+    // MARK: Expiry
+
+    @Test func expiredWindowResumesFromCheckpointInTheNextWindow() async throws {
+        let device = Device()
+        let processed = Box<[Int]>([])
+        // A refresh window lasts 30 s and each item takes 10 s, so item 2 is cut off.
+        let errand = try device.launch {
+            try $0.register { [clock = device.clock] in
+                ItemsWorker(clock: clock, processed: processed) { item, attempt in
+                    item == 2 && attempt == 1
+                }
+            }
+        }
+        let id = try await errand.enqueue(WorkRequest(ItemsWorker.self))
+
+        let first = try await device.scheduler.runBackgroundTask(.refresh)
+
+        #expect(first == .init(kind: .refresh, wasExpired: true, completion: .completed(success: false)))
+        #expect(await processed.value == [0, 1])
+        let afterExpiry = try #require(try await errand.info(for: id))
+        #expect(afterExpiry.state == .enqueued)
+        #expect(try afterExpiry.progress?.decode(Int.self) == 2)
+        #expect(afterExpiry.nextRunAt == device.clock.now)   // due again now: expiry isn't a retry, so no backoff
+        #expect(device.scheduler.pendingRequests[.refresh]?.earliestBeginDate == device.clock.now)
+
+        let second = try await device.scheduler.runBackgroundTask(.processing)
+
+        #expect(second.completion == .completed(success: true))
+        #expect(await processed.value == Array(0..<10))
+        #expect(try await errand.info(for: id)?.state == .succeeded)
+    }
+
+    @Test func earlyExpiryStopsWorkAndCompletesTheWindow() async throws {
+        let device = Device()
+        let started = Signal()
+        let errand = try device.launch { _ in
+            started.fire()
+            try await sleepUntilCancelled()
+            return .success
+        }
+        let id = try await errand.enqueue(WorkRequest(ScriptedWorker.self))
+
+        let window = Task { try await device.scheduler.runBackgroundTask(.processing) }
+        await started.wait()
+        device.scheduler.expireBackgroundTasks()
+
+        #expect(try await window.value == .init(kind: .processing, wasExpired: true, completion: .completed(success: false)))
+        #expect(try await errand.info(for: id)?.state == .enqueued)
+        #expect(device.scheduler.pendingRequests.count == 2)
+    }
+
+    @Test func expiringOneWindowLeavesTheOtherRunning() async throws {
+        let device = Device()
+        let aStarted = Signal()
+        let bStarted = Signal()
+        let releaseB = Signal()
+        // One worker per window, so each window runs one job.
+        let errand = try device.launch(maxConcurrentWork: 1) { context in
+            switch try context.input(String.self) {
+            case "A" where context.runAttemptCount == 1:
+                aStarted.fire()
+                try await sleepUntilCancelled()
+            case "B":
+                bStarted.fire()
+                await releaseB.wait()
+            default:
+                break
+            }
+            return .success
+        }
+        let a = try await errand.enqueue(WorkRequest(ScriptedWorker.self, input: "A"))
+        let b = try await errand.enqueue(WorkRequest(ScriptedWorker.self, input: "B"))
+
+        let refresh = Task { try await device.scheduler.runBackgroundTask(.refresh) }
+        await aStarted.wait()
+        let processing = Task { try await device.scheduler.runBackgroundTask(.processing) }
+        await bStarted.wait()
+
+        device.scheduler.expireBackgroundTask(.refresh)
+        #expect(try await refresh.value.wasExpired)
+        #expect(try await errand.info(for: b)?.state == .running)
+
+        // The processing window carries on, and picks up the expired work too.
+        releaseB.fire()
+        #expect(try await processing.value == .init(kind: .processing, wasExpired: false, completion: .completed(success: true)))
+        #expect(try await errand.info(for: a)?.state == .succeeded)
+        #expect(try await errand.info(for: b)?.state == .succeeded)
+    }
+
+    // MARK: Crash, force-quit and relaunch
+
+    @Test func forceQuitMidRunThenRelaunchRecoversAndResumes() async throws {
+        let device = Device()
+        let processed = Box<[Int]>([])
+        let stalled = Signal()
+        let worker: (inout WorkerRegistry) throws -> Void = {
+            try $0.register { [clock = device.clock] in
+                ItemsWorker(clock: clock, processed: processed) { item, attempt in
+                    guard item == 4, attempt == 1 else { return false }
+                    stalled.fire()
+                    return true
+                }
+            }
+        }
+        let first = try device.launch(worker)
+        let id = try await first.enqueue(WorkRequest(ItemsWorker.self))
+
+        let window = Task { try await device.scheduler.runBackgroundTask(.processing) }
+        await stalled.wait()   // items 0-3 are done and checkpointed
+        await device.scheduler.forceQuit(first)
+
+        #expect(try await window.value.completion == .terminated)
+        #expect(device.scheduler.pendingRequests.isEmpty)   // the system dropped them
+        #expect(!device.scheduler.isRegistered)
+        await #expect(throws: (any Error).self) { try await first.info(for: id) }
+
+        let second = try device.launch(worker)
+        #expect(try await second.info(for: id)?.state == .running)   // as the killed app left it
+        try await second.start()
+
+        let recovered = try #require(try await second.info(for: id))
+        #expect(recovered.state == .enqueued)
+        #expect(device.scheduler.pendingRequests.count == 2)        // asked again after the force-quit
+
+        try await device.scheduler.runBackgroundTask(.processing)
+        #expect(await processed.value == Array(0..<10))
+        let finished = try #require(try await second.info(for: id))
+        #expect(finished.state == .succeeded)
+        #expect(finished.runAttemptCount == 2)
+    }
+
+    @Test func crashKeepsPendingRequests() async throws {
+        let device = Device()
+        let first = try device.launch { _ in .success }
+        let id = try await first.enqueue(WorkRequest(ScriptedWorker.self, initialDelay: .seconds(60)))
+        let requests = device.scheduler.pendingRequests
+
+        await device.scheduler.crash(first)
+        #expect(device.scheduler.pendingRequests == requests)
+
+        // The system launches the relaunched app straight into a window; it recovers first.
+        let second = try device.launch { _ in .success }
+        device.clock.advance(by: .seconds(60))
+        try await device.scheduler.runBackgroundTask(.refresh)
+        #expect(try await second.info(for: id)?.state == .succeeded)
+    }
+
+    @Test func windowAfterRelaunchRecoversBeforeRunning() async throws {
+        let device = Device()
+        let started = Signal()
+        let first = try device.launch {
+            if $0.runAttemptCount == 1 {
+                started.fire()
+                try await sleepUntilCancelled()
+            }
+            return .success
+        }
+        let id = try await first.enqueue(WorkRequest(ScriptedWorker.self))
+        let window = Task { try await device.scheduler.runBackgroundTask(.processing) }
+        await started.wait()
+        await device.scheduler.crash(first)
+        #expect(try await window.value.completion == .terminated)
+
+        // The relaunched app never calls `start()`: the window must recover the work itself.
+        let second = try device.launch { _ in .success }
+        let report = try await device.scheduler.runBackgroundTask(.refresh)
+        #expect(report.completion == .completed(success: true))
+        #expect(try await second.info(for: id)?.state == .succeeded)
+    }
+}
