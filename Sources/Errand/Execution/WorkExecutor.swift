@@ -161,7 +161,8 @@ package actor WorkExecutor {
             while true {
                 if generation == startGeneration, inFlight < maxConcurrent {
                     let due = try await store.dueRecords(at: clock.now, limit: maxConcurrent + attempted.count + claimed.count)
-                    let next = due.lazy.map(\.id).filter { !attempted.contains($0) && !self.claimed.contains($0) }
+                    let skip = attempted.union(claimed)
+                    let next = due.map(\.id).filter { !skip.contains($0) }
                     for id in next.prefix(maxConcurrent - inFlight) {
                         attempted.insert(id)
                         inFlight += 1
