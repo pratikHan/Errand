@@ -10,6 +10,9 @@ package struct WorkRecord: Sendable, Hashable, Identifiable {
     package var uniqueName: String?
     /// How many times a worker has started this work.
     package var runAttemptCount: Int
+    /// How many runs ended asking to retry. Unlike ``runAttemptCount``, runs cut short by
+    /// expiry or a crash don't count; this is what ``BackoffPolicy`` limits apply to.
+    package var retryCount: Int
     /// The latest checkpoint, if any.
     package var progress: WorkData?
     /// The worker's output, if any.
@@ -35,6 +38,7 @@ package struct WorkRecord: Sendable, Hashable, Identifiable {
             state: isBlocked ? .blocked : .enqueued,
             uniqueName: uniqueName,
             runAttemptCount: 0,
+            retryCount: 0,
             progress: nil,
             output: nil,
             enqueuedAt: enqueuedAt,
@@ -49,6 +53,7 @@ package struct WorkRecord: Sendable, Hashable, Identifiable {
         state: WorkState,
         uniqueName: String?,
         runAttemptCount: Int,
+        retryCount: Int,
         progress: WorkData?,
         output: WorkData?,
         enqueuedAt: Date,
@@ -60,6 +65,7 @@ package struct WorkRecord: Sendable, Hashable, Identifiable {
         self.state = state
         self.uniqueName = uniqueName
         self.runAttemptCount = runAttemptCount
+        self.retryCount = retryCount
         self.progress = progress
         self.output = output
         self.enqueuedAt = enqueuedAt

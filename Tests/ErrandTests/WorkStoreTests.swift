@@ -53,6 +53,7 @@ private final class TemporaryDirectory {
             enqueuedAt: t0
         )
         record.runAttemptCount = 2
+        record.retryCount = 1
         record.progress = try WorkData(40)
         record.output = .empty
         try await store.insert(record)

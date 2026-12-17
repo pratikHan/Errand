@@ -1,0 +1,314 @@
+import Foundation
+
+/// Runs persisted work: creates the worker, applies its result, and handles retry, expiry and cancellation.
+///
+/// Every state change goes through ``WorkStore``, so the outcome of a run is on disk before
+/// ``execute(_:)`` returns. A given piece of work never runs twice at the same time in one executor.
+///
+/// Delivery is *at least once*: if a run is cut short (expiry, crash) its result is discarded and
+/// the work runs again, resuming from its last checkpoint.
+package actor WorkExecutor {
+    /// What happened when the executor tried to run a piece of work.
+    package enum Outcome: Sendable, Hashable {
+        /// The worker succeeded; the work is finished.
+        case succeeded
+        /// Periodic work finished a period and is due again at `nextRunAt`.
+        case rescheduled(nextRunAt: Date)
+        /// The worker asked to retry, or threw a retryable error; it's due again at `nextRunAt`.
+        case retrying(nextRunAt: Date)
+        /// The work failed permanently.
+        case failed
+        /// The run was stopped because background time ran out; the work is due again now.
+        case expired
+        /// The work was cancelled.
+        case cancelled
+        /// No worker is registered for the work's name, so it failed.
+        case unknownWorker
+        /// The work wasn't `enqueued`, so it didn't run.
+        case notRunnable(WorkState)
+        /// The work is already running in this executor.
+        case alreadyRunning
+    }
+
+    private enum StopReason {
+        case expired
+        case cancelled
+    }
+
+    private struct ActiveRun {
+        let token: UUID
+        let task: Task<WorkResult, any Error>
+        var stopReason: StopReason?
+    }
+
+    private let store: WorkStore
+    private let registry: WorkerRegistry
+    private let clock: any WorkClock
+    private let errorClassifier: ErrorClassifier
+
+    /// Work claimed by an ``execute(_:)`` call, from its first line until its result is saved.
+    private var claimed: Set<WorkID> = []
+    /// Work whose worker task is currently running.
+    private var runs: [WorkID: ActiveRun] = [:]
+    /// Claimed work that was cancelled before its worker task started.
+    private var cancelledWhileStarting: Set<WorkID> = []
+    /// Incremented by ``expireRunningWork()`` so in-flight calls notice the window has closed.
+    private var generation = 0
+
+    /// Creates an executor.
+    package init(
+        store: WorkStore,
+        registry: WorkerRegistry,
+        clock: any WorkClock = SystemWorkClock(),
+        errorClassifier: ErrorClassifier = .default
+    ) {
+        self.store = store
+        self.registry = registry
+        self.clock = clock
+        self.errorClassifier = errorClassifier
+    }
+
+    /// The IDs of work whose worker is running right now.
+    package var runningIDs: Set<WorkID> { Set(runs.keys) }
+
+    /// Runs one piece of work now, whether or not it's due, and saves the result.
+    ///
+    /// - Throws: ``WorkStoreError/notFound(_:)``, or a store error if saving fails.
+    package func execute(_ id: WorkID) async throws -> Outcome {
+        try await execute(id, generation: generation)
+    }
+
+    /// Runs work as part of the background window identified by `startGeneration`.
+    private func execute(_ id: WorkID, generation startGeneration: Int) async throws -> Outcome {
+        // Claim before the first `await`: actor methods can interleave at suspension points.
+        guard claimed.insert(id).inserted else { return .alreadyRunning }
+        defer {
+            claimed.remove(id)
+            cancelledWhileStarting.remove(id)
+        }
+
+        guard let record = try await store.record(id) else { throw WorkStoreError.notFound(id) }
+        guard record.state == .enqueued else { return .notRunnable(record.state) }
+
+        guard let worker = registry.makeWorker(named: record.request.workerName) else {
+            try await store.transition(id, on: .fail, at: clock.now)
+            return .unknownWorker
+        }
+
+        let started: WorkRecord
+        do {
+            started = try await store.transition(id, on: .start, at: clock.now) { $0.runAttemptCount += 1 }
+        } catch let error as WorkStateError {
+            // Cancelled between the read above and now.
+            guard case .invalidTransition(let from, _) = error else { throw error }
+            return .notRunnable(from)
+        }
+
+        // `maxAge` is checked here too: expired runs never reach the retry check below.
+        if started.retryCount > 0 || started.runAttemptCount > 1, isTooOld(started) {
+            try await store.transition(id, on: .fail, at: clock.now)
+            return .failed
+        }
+
+        // `cancel(_:)` ran while the start was being saved; it has already marked the work cancelled.
+        guard !cancelledWhileStarting.contains(id) else { return .cancelled }
+
+        // The background window closed while this run was starting.
+        guard generation == startGeneration else {
+            try await store.transition(id, on: .expire, at: clock.now)
+            return .expired
+        }
+
+        let token = UUID()
+        let context = WorkContext(
+            id: id,
+            runAttemptCount: started.runAttemptCount,
+            tags: started.request.tags,
+            inputData: started.request.input,
+            checkpointData: started.progress
+        ) { [self] progress in
+            try await saveCheckpoint(progress, for: id, token: token)
+        }
+        let task = Task { try await worker.run(context) }
+        runs[id] = ActiveRun(token: token, task: task, stopReason: nil)
+
+        let result = await task.result
+        let stopReason = runs.removeValue(forKey: id)?.stopReason
+
+        switch stopReason {
+        // The store was updated when the run was stopped; this run's result is discarded.
+        case .expired: return .expired
+        case .cancelled: return .cancelled
+        case nil: return try await apply(result, to: started)
+        }
+    }
+
+    /// Runs all due work, at most `maxConcurrent` at a time, until nothing more is due.
+    ///
+    /// Each piece of work runs at most once per call. Stops starting new work after
+    /// ``expireRunningWork()`` is called.
+    ///
+    /// - Returns: The outcome for each piece of work that was tried.
+    @discardableResult
+    package func runDueWork(maxConcurrent: Int = 4) async throws -> [WorkID: Outcome] {
+        let maxConcurrent = max(maxConcurrent, 1)
+        let startGeneration = generation
+        var attempted: Set<WorkID> = []
+        var outcomes: [WorkID: Outcome] = [:]
+
+        try await withThrowingTaskGroup(of: (WorkID, Outcome).self) { group in
+            var inFlight = 0
+            while true {
+                if generation == startGeneration, inFlight < maxConcurrent {
+                    let due = try await store.dueRecords(at: clock.now, limit: maxConcurrent + attempted.count + claimed.count)
+                    let next = due.lazy.map(\.id).filter { !attempted.contains($0) && !self.claimed.contains($0) }
+                    for id in next.prefix(maxConcurrent - inFlight) {
+                        attempted.insert(id)
+                        inFlight += 1
+                        group.addTask { (id, try await self.execute(id, generation: startGeneration)) }
+                    }
+                }
+                guard inFlight > 0, let (id, outcome) = try await group.next() else { break }
+                inFlight -= 1
+                outcomes[id] = outcome
+            }
+        }
+        return outcomes
+    }
+
+    /// Stops every running worker because background time is up, and puts its work back in the queue.
+    ///
+    /// Call this from the system's expiration handler. The store is updated before this returns,
+    /// even if a worker ignores cancellation. Expired work doesn't count as a failed attempt.
+    ///
+    /// - Returns: The IDs of the work that was stopped.
+    @discardableResult
+    package func expireRunningWork() async throws -> [WorkID] {
+        generation += 1
+        let stopping = runs.filter { $0.value.stopReason == nil }
+        for (id, run) in stopping {
+            runs[id]?.stopReason = .expired
+            run.task.cancel()
+        }
+        let now = clock.now
+        for id in stopping.keys {
+            try await store.transition(id, on: .expire, at: now)
+        }
+        return Array(stopping.keys)
+    }
+
+    /// Cancels work. If it's running, its worker is cancelled too.
+    ///
+    /// - Returns: `false` if the work had already finished.
+    /// - Throws: ``WorkStoreError/notFound(_:)``.
+    @discardableResult
+    package func cancel(_ id: WorkID) async throws -> Bool {
+        if let run = runs[id], run.stopReason == nil {
+            runs[id]?.stopReason = .cancelled
+            run.task.cancel()
+        } else if claimed.contains(id), runs[id] == nil {
+            cancelledWhileStarting.insert(id)
+        }
+        do {
+            try await store.transition(id, on: .cancel, at: clock.now)
+            return true
+        } catch WorkStateError.invalidTransition {
+            return false
+        }
+    }
+
+    // MARK: Private
+
+    private func saveCheckpoint(_ progress: WorkData, for id: WorkID, token: UUID) async throws {
+        // Ignore checkpoints from a run that has already been replaced.
+        guard runs[id]?.token == token else { return }
+        try await store.saveProgress(progress, for: id, at: clock.now)
+    }
+
+    private func apply(_ result: Result<WorkResult, any Error>, to record: WorkRecord) async throws -> Outcome {
+        switch result {
+        case .success(let workResult):
+            switch workResult.outcome {
+            case .success:
+                let output: WorkData?
+                do {
+                    output = try encode(workResult.output)
+                } catch {
+                    return try await fail(record)
+                }
+                return try await finish(record, output: output)
+            case .retry:
+                return try await retryOrFail(record)
+            case .failure:
+                return try await fail(record, output: try? encode(workResult.output))
+            }
+        case .failure(let error):
+            switch errorClassifier.disposition(for: error) {
+            case .retry: return try await retryOrFail(record)
+            case .fail: return try await fail(record)
+            }
+        }
+    }
+
+    /// Encodes a worker's output, or returns `nil` if there's none.
+    private func encode(_ output: (any Encodable & Sendable)?) throws -> WorkData? {
+        try output.map { try WorkData($0) }
+    }
+
+    private func finish(_ record: WorkRecord, output: WorkData?) async throws -> Outcome {
+        if case .periodic = record.request.kind {
+            return try await reschedule(record, output: output)
+        }
+        try await store.transition(record.id, on: .succeed, at: clock.now) { $0.output = output }
+        return .succeeded
+    }
+
+    private func retryOrFail(_ record: WorkRecord) async throws -> Outcome {
+        let now = clock.now
+        let attempt = record.retryCount + 1
+        let policy = record.request.backoff
+        guard policy.allowsRetry(afterAttempt: attempt, age: age(of: record, at: now)) else {
+            return try await fail(record)
+        }
+        let nextRunAt = now.addingTimeInterval(policy.delay(forAttempt: attempt).seconds)
+        try await store.transition(record.id, on: .retry, at: now) {
+            $0.retryCount = attempt
+            $0.nextRunAt = nextRunAt
+        }
+        return .retrying(nextRunAt: nextRunAt)
+    }
+
+    private func fail(_ record: WorkRecord, output: WorkData? = nil) async throws -> Outcome {
+        // Periodic work never fails for good; a failed period just waits for the next one.
+        if case .periodic = record.request.kind {
+            return try await reschedule(record, output: output)
+        }
+        try await store.transition(record.id, on: .fail, at: clock.now) { $0.output = output }
+        return .failed
+    }
+
+    private func reschedule(_ record: WorkRecord, output: WorkData?) async throws -> Outcome {
+        guard case .periodic(let interval, let flex) = record.request.kind else {
+            preconditionFailure("reschedule called for one-time work")
+        }
+        let now = clock.now
+        // The next period's flex window opens `interval - flex` from now.
+        let nextRunAt = now.addingTimeInterval((interval - flex).seconds)
+        try await store.transition(record.id, on: .reschedule, at: now) {
+            $0.output = output
+            $0.progress = nil
+            $0.retryCount = 0
+            $0.nextRunAt = nextRunAt
+        }
+        return .rescheduled(nextRunAt: nextRunAt)
+    }
+
+    private func isTooOld(_ record: WorkRecord) -> Bool {
+        guard let maxAge = record.request.backoff.maxAge else { return false }
+        return age(of: record, at: clock.now) >= maxAge
+    }
+
+    private func age(of record: WorkRecord, at now: Date) -> Duration {
+        .seconds(max(now.timeIntervalSince(record.enqueuedAt), 0))
+    }
+}

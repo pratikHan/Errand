@@ -59,8 +59,8 @@ package actor WorkStore {
     package func insert(_ records: [WorkRecord]) throws {
         let insertWork = try db.prepare("""
             INSERT INTO work (id, state, unique_name, request, run_attempt_count, progress, output,
-                              enqueued_at, next_run_at, updated_at, finished_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                              enqueued_at, next_run_at, updated_at, finished_at, retry_count)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """)
         let insertTag = try db.prepare("INSERT INTO work_tag (work_id, tag) VALUES (?, ?)")
         try db.transaction {
@@ -76,7 +76,8 @@ package actor WorkStore {
                     .date(record.enqueuedAt),
                     .optionalDate(record.nextRunAt),
                     .date(record.updatedAt),
-                    .optionalDate(record.finishedAt)
+                    .optionalDate(record.finishedAt),
+                    .integer(Int64(record.retryCount))
                 )
                 for tag in record.request.tags {
                     try insertTag.run(.text(record.id.description), .text(tag))
@@ -241,7 +242,7 @@ package actor WorkStore {
 
     private static let columns = """
         work.id, work.state, work.unique_name, work.request, work.run_attempt_count, work.progress, work.output, \
-        work.enqueued_at, work.next_run_at, work.updated_at, work.finished_at
+        work.enqueued_at, work.next_run_at, work.updated_at, work.finished_at, work.retry_count
         """
 
     private func fetch(_ id: WorkID) throws -> WorkRecord? {
@@ -254,7 +255,7 @@ package actor WorkStore {
     private func save(_ record: WorkRecord) throws {
         try db.prepare("""
             UPDATE work SET state = ?, run_attempt_count = ?, progress = ?, output = ?,
-                            next_run_at = ?, updated_at = ?, finished_at = ?
+                            next_run_at = ?, updated_at = ?, finished_at = ?, retry_count = ?
             WHERE id = ?
             """)
             .run(
@@ -265,6 +266,7 @@ package actor WorkStore {
                 .optionalDate(record.nextRunAt),
                 .date(record.updatedAt),
                 .optionalDate(record.finishedAt),
+                .integer(Int64(record.retryCount)),
                 .text(record.id.description)
             )
     }
@@ -293,6 +295,7 @@ package actor WorkStore {
             state: state,
             uniqueName: row.isNull(2) ? nil : row.text(2),
             runAttemptCount: Int(row.integer(4)),
+            retryCount: Int(row.integer(11)),
             progress: row.isNull(5) ? nil : WorkData(bytes: row.blob(5)),
             output: row.isNull(6) ? nil : WorkData(bytes: row.blob(6)),
             enqueuedAt: Date(timeIntervalSinceReferenceDate: row.real(7)),
@@ -343,7 +346,8 @@ package actor WorkStore {
             enqueued_at       REAL NOT NULL,
             next_run_at       REAL,
             updated_at        REAL NOT NULL,
-            finished_at       REAL
+            finished_at       REAL,
+            retry_count       INTEGER NOT NULL
         );
         CREATE INDEX work_state_next_run ON work (state, next_run_at);
         CREATE INDEX work_unique_name ON work (unique_name) WHERE unique_name IS NOT NULL;
