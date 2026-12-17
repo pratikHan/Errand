@@ -37,9 +37,12 @@ public actor Errand {
     private let executor: WorkExecutor
     private let backend: any SchedulerBackend
     private let clock: any WorkClock
+    private let conditions: any DeviceConditionsMonitor
     private let maxConcurrentWork: Int
 
     private var startTask: Task<Void, any Error>?
+    /// Stops running work whose constraints stop being met. Runs from ``start()`` until ``terminate()``.
+    private var conditionsTask: Task<Void, Never>?
     private var isTerminated = false
     /// Bumped by each ``scheduleBackgroundWork()`` call, so a stale plan never replaces a newer one.
     private var scheduleVersion = 0
@@ -52,6 +55,7 @@ public actor Errand {
     ///   - workers: Every worker any saved work may need. Register them all, every launch.
     ///   - backend: The service that grants background time.
     ///   - clock: The source of the current time.
+    ///   - conditions: Reports network, power and storage, which work constraints are checked against.
     ///   - maxConcurrentWork: How many workers may run at once.
     ///   - errorClassifier: Decides which thrown errors are retried.
     /// - Throws: An error if the store can't be opened.
@@ -60,15 +64,20 @@ public actor Errand {
         workers: WorkerRegistry,
         backend: any SchedulerBackend,
         clock: any WorkClock = SystemWorkClock(),
+        conditions: any DeviceConditionsMonitor = SystemConditionsMonitor(),
         maxConcurrentWork: Int = 4,
         errorClassifier: ErrorClassifier = .default
     ) throws {
         let store = try WorkStore(url: storeURL)
         self.store = store
         self.registry = workers
-        self.executor = WorkExecutor(store: store, registry: workers, clock: clock, errorClassifier: errorClassifier)
+        self.executor = WorkExecutor(
+            store: store, registry: workers, clock: clock, errorClassifier: errorClassifier,
+            conditions: { conditions.current }
+        )
         self.backend = backend
         self.clock = clock
+        self.conditions = conditions
         self.maxConcurrentWork = max(maxConcurrentWork, 1)
     }
 
@@ -90,7 +99,8 @@ public actor Errand {
         }
     }
 
-    /// Recovers work interrupted by a crash or kill, and asks for background time again.
+    /// Recovers work interrupted by a crash or kill, asks for background time again,
+    /// and starts watching device conditions.
     ///
     /// Call this on every launch. Force-quitting an app makes the system drop its pending requests,
     /// so they're submitted again here. Safe to call more than once; recovery only happens the first time.
@@ -107,6 +117,7 @@ public actor Errand {
             startTask = nil
             throw error
         }
+        watchConditions()
         await scheduleBackgroundWork()
     }
 
@@ -244,6 +255,7 @@ public actor Errand {
     /// nothing more is saved or submitted, and every later call fails.
     package func terminate() async {
         isTerminated = true
+        conditionsTask?.cancel()
         await executor.terminate()
         await store.close()
     }
@@ -280,6 +292,19 @@ public actor Errand {
         guard !requests.isEmpty else { throw ErrandError.emptyChain }
         if requests.count > 1, requests.contains(where: \.isPeriodic) { throw ErrandError.periodicWorkInChain }
         try validate(requests)
+    }
+
+    /// Stops running work as soon as its constraints stop being met, such as an upload that needs
+    /// Wi-Fi when the device switches to cellular. The work is put back in the queue, not failed.
+    private func watchConditions() {
+        guard conditionsTask == nil else { return }
+        // Subscribe now, so no change between here and the task starting is missed.
+        let updates = conditions.updates()
+        conditionsTask = Task { [executor] in
+            for await conditions in updates {
+                _ = try? await executor.stopWork(unmetIn: conditions)
+            }
+        }
     }
 
     private func cancel(_ records: [WorkRecord]) async throws -> Int {

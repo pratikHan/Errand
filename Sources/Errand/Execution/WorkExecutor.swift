@@ -18,8 +18,12 @@ package actor WorkExecutor {
         case retrying(nextRunAt: Date)
         /// The work failed permanently.
         case failed
-        /// The run was stopped because background time ran out; the work is due again now.
+        /// The run was stopped because background time ran out or its constraints stopped being met;
+        /// the work is due again now.
         case expired
+        /// The work's constraints aren't met by the current device conditions, so it didn't start.
+        /// It stays enqueued and no attempt is counted.
+        case constraintsNotMet([Constraint])
         /// The work was cancelled.
         case cancelled
         /// No worker is registered for the work's name, so it failed.
@@ -43,6 +47,7 @@ package actor WorkExecutor {
         let token: UUID
         let task: Task<WorkResult, any Error>
         let window: WorkWindow?
+        let constraints: Constraints
         var stopReason: StopReason?
         /// Saves the `.expire` transition; the run waits for it so the store is current when it returns.
         var expiryWrite: Task<Void, any Error>?
@@ -52,6 +57,7 @@ package actor WorkExecutor {
     private let registry: WorkerRegistry
     private let clock: any WorkClock
     private let errorClassifier: ErrorClassifier
+    private let conditions: @Sendable () -> DeviceConditions
 
     /// Work claimed by an ``execute(_:)`` call, from its first line until its result is saved.
     private var claimed: Set<WorkID> = []
@@ -69,12 +75,14 @@ package actor WorkExecutor {
         store: WorkStore,
         registry: WorkerRegistry,
         clock: any WorkClock = SystemWorkClock(),
-        errorClassifier: ErrorClassifier = .default
+        errorClassifier: ErrorClassifier = .default,
+        conditions: @escaping @Sendable () -> DeviceConditions = { DeviceConditions() }
     ) {
         self.store = store
         self.registry = registry
         self.clock = clock
         self.errorClassifier = errorClassifier
+        self.conditions = conditions
     }
 
     /// The IDs of work whose worker is running right now.
@@ -99,6 +107,8 @@ package actor WorkExecutor {
 
         guard let record = try await store.record(id) else { throw WorkStoreError.notFound(id) }
         guard record.state == .enqueued else { return .notRunnable(record.state) }
+        let unmet = record.request.constraints.unmet(in: conditions())
+        guard unmet.isEmpty else { return .constraintsNotMet(unmet) }
 
         guard let worker = registry.makeWorker(named: record.request.workerName) else {
             try await store.transition(id, on: .fail, at: clock.now)
@@ -143,7 +153,10 @@ package actor WorkExecutor {
             try await saveCheckpoint(progress, for: id, token: token)
         }
         let task = Task { try await worker.run(context) }
-        runs[id] = ActiveRun(token: token, task: task, window: window, stopReason: nil, expiryWrite: nil)
+        runs[id] = ActiveRun(
+            token: token, task: task, window: window, constraints: started.request.constraints,
+            stopReason: nil, expiryWrite: nil
+        )
 
         let result = await task.result
         let run = runs.removeValue(forKey: id)
@@ -167,8 +180,9 @@ package actor WorkExecutor {
 
     /// Runs all due work, at most `maxConcurrent` at a time, until nothing more is due.
     ///
-    /// Each piece of work runs at most once per call. Stops starting new work once `window` closes
-    /// or ``expireRunningWork()`` is called.
+    /// Each piece of work runs at most once per call. Work whose constraints aren't met is skipped
+    /// (reported as ``Outcome/constraintsNotMet(_:)``) and doesn't take a slot. Stops starting new work
+    /// once `window` closes or ``expireRunningWork()`` is called.
     ///
     /// - Returns: The outcome for each piece of work that was tried.
     @discardableResult
@@ -181,12 +195,21 @@ package actor WorkExecutor {
         try await withThrowingTaskGroup(of: (WorkID, Outcome).self) { group in
             var inFlight = 0
             while true {
-                if !isTerminated, generation == startGeneration, window?.isClosed != true, inFlight < maxConcurrent {
+                // Refill free slots. Skipped work joins `attempted`, so each fetch reaches further down the queue.
+                while !isTerminated, generation == startGeneration, window?.isClosed != true, inFlight < maxConcurrent {
                     let due = try await store.dueRecords(at: clock.now, limit: maxConcurrent + attempted.count + claimed.count)
                     let skip = attempted.union(claimed)
-                    let next = due.map(\.id).filter { !skip.contains($0) }
-                    for id in next.prefix(maxConcurrent - inFlight) {
+                    let fresh = due.filter { !skip.contains($0.id) }
+                    guard !fresh.isEmpty else { break }
+                    let conditions = conditions()
+                    for record in fresh where inFlight < maxConcurrent {
+                        let id = record.id
                         attempted.insert(id)
+                        let unmet = record.request.constraints.unmet(in: conditions)
+                        guard unmet.isEmpty else {
+                            outcomes[id] = .constraintsNotMet(unmet)
+                            continue
+                        }
                         inFlight += 1
                         group.addTask { (id, try await self.execute(id, generation: startGeneration, window: window)) }
                     }
@@ -219,6 +242,15 @@ package actor WorkExecutor {
     package func expire(_ window: WorkWindow) async throws -> [WorkID] {
         window.close()
         return try await expireRuns { $0.window === window }
+    }
+
+    /// Stops running work whose constraints `conditions` no longer meet, and puts it back in the queue,
+    /// like ``expireRunningWork()``. It's due again straight away, and starts once its constraints are met.
+    ///
+    /// - Returns: The IDs of the work that was stopped.
+    @discardableResult
+    package func stopWork(unmetIn conditions: DeviceConditions) async throws -> [WorkID] {
+        try await expireRuns { !$0.constraints.isSatisfied(by: conditions) }
     }
 
     /// Stops everything as if the app had been killed: workers are cancelled and nothing more is saved.

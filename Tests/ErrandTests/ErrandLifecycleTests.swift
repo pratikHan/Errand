@@ -52,7 +52,8 @@ private final class Device: Sendable {
         var workers = WorkerRegistry()
         try register(&workers)
         let errand = try Errand(
-            storeURL: store.url, workers: workers, backend: scheduler, clock: clock, maxConcurrentWork: maxConcurrentWork
+            storeURL: store.url, workers: workers, backend: scheduler, clock: clock,
+            conditions: scheduler.conditions, maxConcurrentWork: maxConcurrentWork
         )
         errand.registerBackgroundTasks()
         return errand
@@ -513,5 +514,79 @@ private func step(_ tag: String, input: Int? = nil) throws -> WorkRequest {
         #expect(try await errand.cancelAll(uniqueName: "calc") == 1)   // the second was cancelled by the cascade
         #expect(try await errand.infos(uniqueName: "calc").allSatisfy { $0.state == .cancelled })
         #expect(try await errand.allInfos().filter { $0.state == .enqueued }.count == 1)
+    }
+}
+
+@Suite(.timeLimit(.minutes(1))) struct ErrandConstraintTests {
+    @Test func windowSkipsWorkUntilItsConstraintsAreMet() async throws {
+        let device = Device()
+        device.scheduler.deviceConditions = DeviceConditions(network: .metered)
+        let errand = try device.launch { _ in .success }
+        let upload = WorkRequest(ScriptedWorker.self, constraints: [.network(.unmetered)])
+        let other = WorkRequest(ScriptedWorker.self)
+        try await errand.enqueue([upload, other])
+
+        let report = try await device.scheduler.runBackgroundTask(.refresh)
+
+        #expect(report.completion == .completed(success: true))
+        #expect(try await errand.info(for: other.id)?.state == .succeeded)
+        let waiting = try #require(try await errand.info(for: upload.id))
+        #expect(waiting.state == .enqueued)
+        #expect(waiting.runAttemptCount == 0)
+        #expect(device.scheduler.pendingRequests.count == 2)   // still asking for time
+
+        device.scheduler.deviceConditions.network = .unmetered
+        try await device.scheduler.runBackgroundTask(.refresh)
+        #expect(try await errand.info(for: upload.id)?.state == .succeeded)
+    }
+
+    @Test func batteryAndStorageConstraintsAreChecked() async throws {
+        let device = Device()
+        device.scheduler.deviceConditions = DeviceConditions(isBatteryLow: true, isStorageLow: true)
+        let errand = try device.launch { _ in .success }
+        let battery = WorkRequest(ScriptedWorker.self, constraints: [.batteryNotLow])
+        let storage = WorkRequest(ScriptedWorker.self, constraints: [.storageNotLow])
+        try await errand.enqueue([battery, storage])
+
+        try await device.scheduler.runBackgroundTask(.refresh)
+        #expect(try await errand.info(for: battery.id)?.state == .enqueued)
+        #expect(try await errand.info(for: storage.id)?.state == .enqueued)
+
+        device.scheduler.deviceConditions.isBatteryLow = false
+        try await device.scheduler.runBackgroundTask(.refresh)
+        #expect(try await errand.info(for: battery.id)?.state == .succeeded)
+        #expect(try await errand.info(for: storage.id)?.state == .enqueued)
+    }
+
+    @Test func losingWiFiMidUploadStopsItAndItResumesLater() async throws {
+        let device = Device()
+        let processed = Box<[Int]>([])
+        let stalled = Signal()
+        let errand = try device.launch {
+            try $0.register { [clock = device.clock] in
+                ItemsWorker(clock: clock, processed: processed) { item, attempt in
+                    guard item == 3, attempt == 1 else { return false }
+                    stalled.fire()
+                    return true
+                }
+            }
+        }
+        let id = try await errand.enqueue(WorkRequest(ItemsWorker.self, constraints: [.network(.unmetered)]))
+
+        let window = Task { try await device.scheduler.runBackgroundTask(.processing) }
+        await stalled.wait()
+        device.scheduler.deviceConditions.network = .metered   // Wi-Fi → cellular
+
+        let report = try await window.value
+        #expect(report == .init(kind: .processing, wasExpired: false, completion: .completed(success: true)))
+        let stopped = try #require(try await errand.info(for: id))
+        #expect(stopped.state == .enqueued)
+        #expect(try stopped.progress?.decode(Int.self) == 3)
+        #expect(await processed.value == [0, 1, 2])
+
+        device.scheduler.deviceConditions.network = .unmetered
+        try await device.scheduler.runBackgroundTask(.processing)
+        #expect(try await errand.info(for: id)?.state == .succeeded)
+        #expect(await processed.value == Array(0..<10))
     }
 }

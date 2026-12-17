@@ -27,6 +27,7 @@ private let noJitter = BackoffPolicy.exponential(initialDelay: .seconds(10), jit
 private struct Harness {
     let store: WorkStore
     let clock: ManualClock
+    let conditions = SimulatedConditions()
     let executor: WorkExecutor
 
     init(
@@ -37,7 +38,10 @@ private struct Harness {
         clock = ManualClock()
         var registry = WorkerRegistry()
         try registry.register { ScriptedWorker(body: body) }
-        executor = WorkExecutor(store: store, registry: registry, clock: clock, errorClassifier: classifier)
+        executor = WorkExecutor(
+            store: store, registry: registry, clock: clock, errorClassifier: classifier,
+            conditions: { [conditions] in conditions.current }
+        )
     }
 
     func enqueue(_ request: WorkRequest) async throws -> WorkID {
@@ -494,5 +498,68 @@ extension WorkExecutorTests {
 
         #expect(try await run.value == .cancelled)
         #expect(try await harness.record(id).state == .cancelled)
+    }
+}
+
+extension WorkExecutorTests {
+    // MARK: Constraints
+
+    @Test func unmetConstraintsDontStartWorkOrCountAnAttempt() async throws {
+        let harness = try Harness { _ in .success }
+        harness.conditions.current = DeviceConditions(network: .metered, isCharging: false)
+        let id = try await harness.enqueue(
+            WorkRequest(workerName: ScriptedWorker.name, constraints: [.network(.unmetered), .requiresCharging, .batteryNotLow])
+        )
+
+        #expect(try await harness.executor.execute(id) == .constraintsNotMet([.network(.unmetered), .requiresCharging]))
+        let record = try await harness.record(id)
+        #expect(record.state == .enqueued)
+        #expect(record.runAttemptCount == 0)
+        #expect(try await harness.store.history(for: id).isEmpty)
+
+        harness.conditions.current = DeviceConditions()
+        #expect(try await harness.executor.execute(id) == .succeeded)
+    }
+
+    @Test func runDueWorkSkipsUnmetWorkWithoutUsingASlot() async throws {
+        let harness = try Harness { _ in .success }
+        harness.conditions.current = DeviceConditions(network: .offline)
+        var blocked: [WorkID] = []
+        for _ in 0..<10 {
+            blocked.append(try await harness.enqueue(WorkRequest(workerName: ScriptedWorker.name, constraints: [.network(.connected)])))
+        }
+        harness.clock.advance(by: .seconds(1))   // the runnable one is due last
+        let runnable = try await harness.enqueue()
+
+        let outcomes = try await harness.executor.runDueWork(maxConcurrent: 1)
+
+        #expect(outcomes[runnable] == .succeeded)
+        #expect(blocked.allSatisfy { outcomes[$0] == .constraintsNotMet([.network(.connected)]) })
+        #expect(try await harness.store.count(in: .enqueued) == 10)
+    }
+
+    @Test func losingAConstraintStopsOnlyTheWorkThatNeedsIt() async throws {
+        let started = Signal()
+        let harness = try Harness { _ in
+            started.fire()
+            try await sleepUntilCancelled()
+            return .success
+        }
+        let needsWiFi = try await harness.enqueue(WorkRequest(workerName: ScriptedWorker.name, constraints: [.network(.unmetered)]))
+        let anyNetwork = try await harness.enqueue(WorkRequest(workerName: ScriptedWorker.name, constraints: [.network(.connected)]))
+        let run = Task { try await harness.executor.runDueWork() }
+        await started.wait()
+        await started.wait()
+
+        let lost = DeviceConditions(network: .metered)
+        #expect(try await harness.executor.stopWork(unmetIn: lost) == [needsWiFi])
+        let record = try await harness.record(needsWiFi)
+        #expect(record.state == .enqueued)
+        #expect(record.retryCount == 0)
+        #expect(try await harness.store.history(for: needsWiFi).last?.event == .expire)
+        #expect(try await harness.record(anyNetwork).state == .running)
+
+        try await harness.executor.expireRunningWork()
+        #expect(try await run.value == [needsWiFi: .expired, anyNetwork: .expired])
     }
 }

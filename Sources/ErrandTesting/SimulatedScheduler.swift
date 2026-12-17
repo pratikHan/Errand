@@ -53,12 +53,15 @@ public final class SimulatedScheduler: SchedulerBackend, @unchecked Sendable {
     private var launchHandler: (@Sendable (any BackgroundTask) -> Void)?
     private var pending: [BackgroundTaskKind: BackgroundTaskRequest] = [:]
     private var active: [BackgroundTaskKind: SimulatedBackgroundTask] = [:]
-    private var conditions: DeviceConditions
+
+    /// The simulated device's network and power. Pass it to `Errand` as its `conditions`,
+    /// so job constraints and window requirements see the same device.
+    public let conditions: SimulatedConditions
 
     /// Creates a scheduler whose windows are timed on `clock`.
-    public init(clock: ManualClock, deviceConditions: DeviceConditions = DeviceConditions()) {
+    public init(clock: ManualClock, conditions: SimulatedConditions = SimulatedConditions()) {
         self.clock = clock
-        self.conditions = deviceConditions
+        self.conditions = conditions
     }
 
     /// How long a window of `kind` lasts by default: 30 seconds for refresh, unlimited for processing.
@@ -70,9 +73,10 @@ public final class SimulatedScheduler: SchedulerBackend, @unchecked Sendable {
     }
 
     /// The device's network and power, checked against a request before its window starts.
+    /// The same value as ``conditions``' `current`.
     public var deviceConditions: DeviceConditions {
-        get { lock.withLock { conditions } }
-        set { lock.withLock { conditions = newValue } }
+        get { conditions.current }
+        set { conditions.current = newValue }
     }
 
     /// Whether an app has registered its launch handler.
@@ -179,6 +183,7 @@ public final class SimulatedScheduler: SchedulerBackend, @unchecked Sendable {
         ignoringEarliestBeginDate: Bool
     ) -> Result<(@Sendable (any BackgroundTask) -> Void, SimulatedBackgroundTask), SimulatedSchedulerError> {
         let now = clock.now
+        let conditions = conditions.current
         return lock.withLock {
             guard let launchHandler else { return .failure(.notRegistered) }
             guard let request = pending[kind] else { return .failure(.noPendingRequest(kind)) }
