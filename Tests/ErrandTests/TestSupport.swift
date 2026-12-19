@@ -62,7 +62,12 @@ struct TemporaryStore {
 }
 
 /// Polls `condition` until it's true or `timeout` passes, for work that happens in the background.
-func eventually(timeout: Duration = .seconds(5), _ condition: () async throws -> Bool) async rethrows -> Bool {
+/// Runs on the caller's actor, so main-actor tests can read main-actor state in `condition`.
+func eventually(
+    isolation: isolated (any Actor)? = #isolation,
+    timeout: Duration = .seconds(5),
+    _ condition: () async throws -> Bool
+) async rethrows -> Bool {
     let clock = ContinuousClock()
     let deadline = clock.now + timeout
     while clock.now < deadline {

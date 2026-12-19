@@ -1,8 +1,10 @@
 import Errand
+import ErrandUI
 import SwiftUI
 
 struct ContentView: View {
     @ObservedObject var model: AppModel
+    @State private var showsInspector = false
 
     var body: some View {
         NavigationStack {
@@ -34,6 +36,12 @@ struct ContentView: View {
             }
             .navigationTitle("Errand check")
             .refreshable { await model.refresh() }
+            .toolbar {
+                Button("Inspector") { showsInspector = true }
+            }
+            .sheet(isPresented: $showsInspector) {
+                ErrandInspector(errand: model.errand)
+            }
         }
     }
 

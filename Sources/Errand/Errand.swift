@@ -32,11 +32,11 @@ public actor Errand {
         URL.applicationSupportDirectory.appending(components: "Errand", "Errand.sqlite")
     }
 
-    private let store: WorkStore
+    let store: WorkStore
     private let registry: WorkerRegistry
-    private let executor: WorkExecutor
+    let executor: WorkExecutor
     private let backend: any SchedulerBackend
-    private let clock: any WorkClock
+    let clock: any WorkClock
     private let conditions: any DeviceConditionsMonitor
     private let lifecycle: any AppLifecycle
     private let transfers: (any TransferClient)?
@@ -139,14 +139,19 @@ public actor Errand {
     /// background just to run a task, and only delivers it if the handler is already registered.
     public nonisolated func registerBackgroundTasks() {
         backend.register { [self] task in
-            // Set up expiry before anything else: the system may take the time back at any moment.
-            let window = WorkWindow()
-            task.expirationHandler = { [executor] in
-                window.close()
-                Task { try? await executor.expire(window) }
-            }
+            let window = prepare(task)
             Task { await self.run(task, in: window) }
         }
+    }
+
+    /// Sets up a granted window's expiry. Call it before anything else: the system may take the time back at any moment.
+    nonisolated func prepare(_ task: any BackgroundTask) -> WorkWindow {
+        let window = WorkWindow()
+        task.expirationHandler = { [executor] in
+            window.close()
+            Task { try? await executor.expire(window) }
+        }
+        return window
     }
 
     /// Hands the system's background `URLSession` events to Errand's transfer session.
@@ -334,7 +339,7 @@ public actor Errand {
     // MARK: Private
 
     /// Runs due work in a granted background window, then asks for the next window.
-    private func run(_ task: any BackgroundTask, in window: WorkWindow) async {
+    func run(_ task: any BackgroundTask, in window: WorkWindow) async {
         var succeeded = true
         do {
             try await start()
@@ -458,7 +463,7 @@ public actor Errand {
     ///
     /// Failures are ignored: the work is saved either way and runs at the next chance,
     /// and the next enqueue, cancel or window tries again.
-    private func scheduleBackgroundWork() async {
+    func scheduleBackgroundWork() async {
         // The queue may have changed: let the foreground loop look again.
         wakeForeground()
         scheduleVersion += 1

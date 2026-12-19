@@ -19,6 +19,7 @@ The package has two products:
 
 - `Errand`: the library.
 - `ErrandTesting`: a test kit (simulated scheduler, controllable clock) for your own tests.
+- `ErrandUI`: `ErrandInspector`, a SwiftUI debug screen.
 
 ## App setup (iOS / visionOS)
 
@@ -72,6 +73,23 @@ func application(_ application: UIApplication, handleEventsForBackgroundURLSessi
 ```
 
 The work succeeds on a 2xx response, retries on 408, 429, 5xx or network errors, and fails otherwise; its output is a `TransferResult`.
+
+### Watching work
+
+```swift
+for await info in errand.updates(for: id) {          // ends when the work finishes
+    print(info.state, info.progress(Int.self) ?? 0)
+}
+for await uploads in errand.updates(taggedWith: "upload") { … }   // [WorkInfo] on every change
+```
+
+In SwiftUI, use `WorkMonitor` (`@Observable`, iOS 17+) or `WorkMonitorObject` (`ObservableObject`, iOS 16):
+
+```swift
+@State private var uploads = WorkMonitor(errand: errand, filter: .tagged("upload"))
+```
+
+`ErrandInspector(errand:)` (in `ErrandUI`) lists all work with its history, and can run it now, cancel it, or simulate a background launch.
 
 ### Simulating background launches
 

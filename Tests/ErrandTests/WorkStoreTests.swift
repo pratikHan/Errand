@@ -327,22 +327,26 @@ private final class TemporaryDirectory {
     }
 
     @Test func recoveringOneThousandJobsTakesUnder50ms() async throws {
-        let directory = TemporaryDirectory()
-        let store = try WorkStore(url: directory.storeURL)
-        let records = (0..<1_000).map { _ in
-            var record = makeRecord()
-            record.state = .running
-            record.nextRunAt = nil
-            return record
+        // Best of three, so other tests running in parallel don't decide the result.
+        var elapsed = Duration.seconds(3600)
+        for _ in 0..<3 {
+            let directory = TemporaryDirectory()
+            let store = try WorkStore(url: directory.storeURL)
+            let records = (0..<1_000).map { _ in
+                var record = makeRecord()
+                record.state = .running
+                record.nextRunAt = nil
+                return record
+            }
+            try await store.insert(records)
+
+            let clock = ContinuousClock()
+            let start = clock.now
+            let recovered = try await store.recoverInterruptedWork(at: at(1))
+            elapsed = min(elapsed, clock.now - start)
+            #expect(recovered.count == 1_000)
         }
-        try await store.insert(records)
 
-        let clock = ContinuousClock()
-        let start = clock.now
-        let recovered = try await store.recoverInterruptedWork(at: at(1))
-        let elapsed = clock.now - start
-
-        #expect(recovered.count == 1_000)
         // Simulators on shared CI runners can be many times slower than a device, so the
         // NFR-5 time budget is only enforced on the host; it's measured on a device in Step 7.
         #if !targetEnvironment(simulator)
@@ -585,5 +589,42 @@ extension WorkStoreTests {
         #expect(try await store.record(ids[2])?.input.decode([Int].self) == [1, 2])
         try await succeed(ids[2], in: store, at: at(3))
         #expect(try await store.prune(finishedBefore: at(100)) == 3)
+    }
+}
+
+extension WorkStoreTests {
+    // MARK: Change ticks
+
+    @Test(.timeLimit(.minutes(1))) func everyWriteTicks() async throws {
+        let store = try WorkStore()
+        var ticks = store.changes.stream().makeAsyncIterator()
+        let record = makeRecord()
+
+        try await store.insert(record)
+        #expect(await ticks.next() != nil)
+        try await store.transition(record.id, on: .start, at: t0)
+        #expect(await ticks.next() != nil)
+        try await store.saveProgress(try WorkData(1), for: record.id, at: t0)
+        #expect(await ticks.next() != nil)
+        try await store.recoverInterruptedWork(at: t0)
+        #expect(await ticks.next() != nil)
+        #expect(try await store.makeDue(record.id, at: t0) == false)   // already due
+        #expect(await ticks.next() != nil)
+
+        await store.close()
+        #expect(await ticks.next() == nil)   // closing ends the stream
+    }
+
+    @Test func makeDueOnlyMovesEnqueuedWorkForward() async throws {
+        let store = try WorkStore()
+        let later = makeRecord(initialDelay: .seconds(60))
+        try await store.insert(later)
+        #expect(try await store.makeDue(later.id, at: at(10)))
+        #expect(try await store.record(later.id)?.nextRunAt == at(10))
+        #expect(try await store.makeDue(later.id, at: at(20)) == false)   // already due: unchanged
+        #expect(try await store.record(later.id)?.nextRunAt == at(10))
+
+        try await store.transition(later.id, on: .cancel, at: at(21))
+        #expect(try await store.makeDue(later.id, at: at(22)) == false)
     }
 }

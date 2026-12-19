@@ -13,12 +13,15 @@ let package = Package(
     products: [
         .library(name: "Errand", targets: ["Errand"]),
         .library(name: "ErrandTesting", targets: ["ErrandTesting"]),
+        .library(name: "ErrandUI", targets: ["ErrandUI"]),
     ],
     targets: [
         .target(name: "Errand"),
         .target(name: "ErrandTesting", dependencies: ["Errand"]),
+        .target(name: "ErrandUI", dependencies: ["Errand"]),
         .testTarget(name: "ErrandTests", dependencies: ["Errand", "ErrandTesting"]),
         .testTarget(name: "ErrandTestingTests", dependencies: ["Errand", "ErrandTesting"]),
+        .testTarget(name: "ErrandUITests", dependencies: ["Errand", "ErrandTesting", "ErrandUI"]),
     ],
     swiftLanguageModes: [.v6]
 )

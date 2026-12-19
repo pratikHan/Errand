@@ -50,3 +50,17 @@ public struct WorkInfo: Sendable, Hashable, Codable, Identifiable {
         self.nextRunAt = nextRunAt
     }
 }
+
+extension WorkInfo {
+    /// The latest checkpoint decoded as `type`, or `nil` if there's none or it isn't a `Value`.
+    public func progress<Value: Decodable>(_ type: Value.Type = Value.self) -> Value? {
+        try? progress?.decode(type)
+    }
+
+    /// The output decoded as `type`, or `nil` if there's none.
+    ///
+    /// - Throws: `DecodingError` if the output isn't a `Value`.
+    public func output<Value: Decodable>(_ type: Value.Type = Value.self) throws -> Value? {
+        try output?.decode(type)
+    }
+}

@@ -788,3 +788,147 @@ private func step(_ tag: String, input: Int? = nil) throws -> WorkRequest {
         }
     }
 }
+
+@Suite(.timeLimit(.minutes(1))) struct ErrandObservationTests {
+    @Test func updatesFollowOneJobUntilItFinishes() async throws {
+        let device = Device()
+        let errand = try device.launch { _ in .success(7) }
+        let id = try await errand.enqueue(WorkRequest(ScriptedWorker.self))
+        let updates = Task {
+            var seen: [WorkInfo] = []
+            for await info in errand.updates(for: id) { seen.append(info) }
+            return seen
+        }
+        #expect(await eventually { device.scheduler.isRegistered })
+
+        try await device.scheduler.runBackgroundTask(.refresh)
+
+        let seen = await updates.value   // the stream ended by itself
+        #expect(seen.first?.state == .enqueued)
+        #expect(seen.last?.state == .succeeded)
+        #expect(try seen.last?.output(Int.self) == 7)
+        #expect(Set(seen).count == seen.count)   // no repeats
+    }
+
+    @Test func updatesForUnknownWorkEndAtOnce() async {
+        let device = Device()
+        let errand = try! device.launch { _ in .success }
+        var count = 0
+        for await _ in errand.updates(for: WorkID()) { count += 1 }
+        #expect(count == 0)
+    }
+
+    @Test func tagUpdatesTrackTheTaggedWork() async throws {
+        let device = Device()
+        let errand = try device.launch { _ in .success }
+        let updates = errand.updates(taggedWith: "photos")
+        var iterator = updates.makeAsyncIterator()
+        #expect(await iterator.next() == [])
+
+        let a = WorkRequest(ScriptedWorker.self, tags: ["photos"])
+        let b = WorkRequest(ScriptedWorker.self, tags: ["photos"])
+        try await errand.enqueue([a, b, WorkRequest(ScriptedWorker.self)])
+        #expect(await iterator.next()?.map(\.id) == [a.id, b.id])
+
+        try await errand.cancel(a.id)
+        #expect(await iterator.next()?.map(\.state) == [.cancelled, .enqueued])
+    }
+
+    @Test func uniqueNameUpdatesTrackTheChain() async throws {
+        let device = Device()
+        let errand = try device.launch { _ in .success }
+        let first = WorkRequest(ScriptedWorker.self)
+        let second = WorkRequest(ScriptedWorker.self)
+        try await errand.enqueueUnique("sync", policy: .keep, WorkChain(first).then(second))
+
+        var iterator = errand.updates(uniqueName: "sync").makeAsyncIterator()
+        #expect(await iterator.next()?.map(\.state) == [.enqueued, .blocked])
+        try await device.scheduler.runBackgroundTask(.refresh)
+        var latest: [WorkInfo]?
+        while let infos = await iterator.next() {
+            latest = infos
+            if infos.allSatisfy({ $0.state == .succeeded }) { break }
+        }
+        #expect(latest?.map(\.id) == [first.id, second.id])
+    }
+
+    @Test func streamsEndWhenTheAppIsKilled() async throws {
+        let device = Device()
+        let errand = try device.launch { _ in .success }
+        try await errand.enqueue(WorkRequest(ScriptedWorker.self))
+        let all = Task {
+            var count = 0
+            for await _ in errand.updates(matching: .all) { count += 1 }
+            return count
+        }
+        try await Task.sleep(for: .milliseconds(20))
+        await device.scheduler.crash(errand)
+        #expect(await all.value >= 1)
+    }
+
+    @Test func historyIsPublic() async throws {
+        let device = Device()
+        let errand = try device.launch { _ in .success }
+        let id = try await errand.enqueue(WorkRequest(ScriptedWorker.self))
+        try await device.scheduler.runBackgroundTask(.refresh)
+        #expect(try await errand.history(for: id).map(\.event) == [.start, .succeed])
+        #expect(try await errand.history(for: WorkID()).isEmpty)
+    }
+
+    @Test func runNowSkipsTheRemainingDelay() async throws {
+        let device = Device()
+        device.lifecycle.state = .active
+        let errand = try device.launch { _ in .success }
+        try await errand.start()
+        let id = try await errand.enqueue(WorkRequest(ScriptedWorker.self, initialDelay: .seconds(3600)))
+
+        #expect(try await errand.runNow(id))
+        #expect(try await eventually { try await errand.info(for: id)?.state == .succeeded })
+        #expect(try await errand.runNow(id) == false)
+    }
+
+    @Test func simulatedLaunchRunsDueWork() async throws {
+        let device = Device()
+        let errand = try device.launch { _ in .success }
+        let id = try await errand.enqueue(WorkRequest(ScriptedWorker.self))
+
+        #expect(await errand.simulateBackgroundLaunch(.processing))
+        #expect(try await errand.info(for: id)?.state == .succeeded)
+    }
+
+    @Test func simulatedLaunchCanExpire() async throws {
+        let device = Device()
+        let errand = try device.launch { [clock = device.clock] _ in
+            clock.advance(by: .seconds(31))   // the run outlasts the window
+            try await sleepUntilCancelled()
+            return .success
+        }
+        let id = try await errand.enqueue(WorkRequest(ScriptedWorker.self))
+
+        #expect(await errand.simulateBackgroundLaunch(.refresh, duration: .seconds(30)) == false)
+        #expect(try await errand.info(for: id)?.state == .enqueued)
+    }
+
+    @MainActor @Test func monitorObjectFollowsItsFilter() async throws {
+        let device = Device()
+        let errand = try device.launch { _ in .success }
+        let monitor = WorkMonitorObject(errand: errand, filter: .tagged("photos"))
+        let tagged = WorkRequest(ScriptedWorker.self, tags: ["photos"])
+        try await errand.enqueue([tagged, WorkRequest(ScriptedWorker.self)])
+
+        #expect(await eventually { monitor.infos.map(\.id) == [tagged.id] })
+        #expect(monitor.info?.state == .enqueued)
+    }
+
+    @available(macOS 14, iOS 17, *)
+    @MainActor @Test func observableMonitorFollowsOneJob() async throws {
+        let device = Device()
+        let errand = try device.launch { _ in .success }
+        let id = try await errand.enqueue(WorkRequest(ScriptedWorker.self))
+        let monitor = WorkMonitor(errand: errand, filter: .work(id))
+        #expect(await eventually { monitor.info?.state == .enqueued })
+
+        try await device.scheduler.runBackgroundTask(.refresh)
+        #expect(await eventually { monitor.info?.state == .succeeded })
+    }
+}

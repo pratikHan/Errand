@@ -108,13 +108,21 @@ package struct WorkRecord: Sendable, Hashable, Identifiable {
 }
 
 /// One entry in a record's state history.
-package struct WorkTransition: Sendable, Hashable {
+public struct WorkTransition: Sendable, Hashable, Codable {
     /// The event that caused the change.
-    package var event: WorkEvent
+    public var event: WorkEvent
     /// The state before the event.
-    package var from: WorkState
+    public var from: WorkState
     /// The state after the event.
-    package var to: WorkState
+    public var to: WorkState
     /// When it happened.
-    package var at: Date
+    public var at: Date
+
+    /// Creates a history entry.
+    public init(event: WorkEvent, from: WorkState, to: WorkState, at: Date) {
+        self.event = event
+        self.from = from
+        self.to = to
+        self.at = at
+    }
 }

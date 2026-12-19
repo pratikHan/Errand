@@ -22,6 +22,9 @@ package actor WorkStore {
     package static let schemaVersion = 1
 
     private let db: SQLiteConnection
+
+    /// Ticks after every write, so observers can read again. Ticks a reader hasn't seen yet are merged into one.
+    package nonisolated let changes = Broadcaster<Void>()
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
 
@@ -60,6 +63,7 @@ package actor WorkStore {
     ///
     /// Insert prerequisites in the same call as, or before, the work that depends on them.
     package func insert(_ records: [WorkRecord], dependencies: [WorkDependency] = []) throws {
+        defer { changes.send(()) }
         try db.transaction {
             try insertRows(records, dependencies: dependencies)
         }
@@ -82,7 +86,8 @@ package actor WorkStore {
         policy: ExistingWorkPolicy,
         at now: Date
     ) throws -> (outcome: UniqueWorkOutcome, cancelled: [WorkID]) {
-        try db.transaction {
+        defer { changes.send(()) }
+        return try db.transaction {
             let existing = try unfinishedRecords(uniqueName: name)
             guard !existing.isEmpty else {
                 try insertRows(records, dependencies: dependencies)
@@ -189,7 +194,8 @@ package actor WorkStore {
         at now: Date,
         update: @Sendable (inout WorkRecord) -> Void = { _ in }
     ) throws -> WorkRecord {
-        try db.transaction {
+        defer { changes.send(()) }
+        return try db.transaction {
             let record = try applyTransition(id, on: event, at: now, update: update)
             if record.state.isFinished {
                 try resolveDependents(of: id, at: now)
@@ -248,6 +254,7 @@ package actor WorkStore {
     ///
     /// - Throws: ``WorkStoreError/notFound(_:)``.
     package func saveProgress(_ progress: WorkData, for id: WorkID, at now: Date) throws {
+        defer { changes.send(()) }
         let updated = try db.prepare("UPDATE work SET progress = ?, updated_at = ? WHERE id = ? RETURNING id")
             .query(.blob(progress.bytes), .date(now), .text(id.description)) { _ in true }
         guard updated.first == true else { throw WorkStoreError.notFound(id) }
@@ -261,6 +268,7 @@ package actor WorkStore {
     /// - Returns: The recovered records' IDs.
     @discardableResult
     package func recoverInterruptedWork(at now: Date) throws -> [WorkID] {
+        defer { changes.send(()) }
         let to = try WorkState.running.next(on: .recover)
         return try db.transaction {
             let ids = try db.prepare("""
@@ -282,8 +290,9 @@ package actor WorkStore {
     /// - Returns: How many records were deleted.
     @discardableResult
     package func prune(finishedBefore cutoff: Date) throws -> Int {
+        defer { changes.send(()) }
         // Keep finished prerequisites of unfinished work: their outputs become its input.
-        try db.prepare("""
+        return try db.prepare("""
             DELETE FROM work WHERE finished_at IS NOT NULL AND finished_at < ?
             AND NOT EXISTS (
                 SELECT 1 FROM work_dependency JOIN work AS dependent ON dependent.id = work_dependency.work_id
@@ -411,9 +420,23 @@ package actor WorkStore {
             }
     }
 
+    /// Makes enqueued work due at `now` if it was due later, for "run now".
+    ///
+    /// - Returns: `false` if the work isn't enqueued or is already due.
+    @discardableResult
+    package func makeDue(_ id: WorkID, at now: Date) throws -> Bool {
+        defer { changes.send(()) }
+        return try db.prepare("""
+            UPDATE work SET next_run_at = ?, updated_at = ? WHERE id = ? AND state = ? AND next_run_at > ? RETURNING id
+            """)
+            .query(.date(now), .date(now), .text(id.description), .text(WorkState.enqueued.rawValue), .date(now)) { _ in true }
+            .first ?? false
+    }
+
     /// Closes the database, as if the app had been killed. Every later call throws.
     package func close() {
         db.close()
+        changes.finish()
     }
 
     // MARK: Private

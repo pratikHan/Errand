@@ -8,6 +8,7 @@
 
 /* Begin PBXBuildFile section */
 		E7A000000000000000000010 /* Errand in Frameworks */ = {isa = PBXBuildFile; productRef = E7A000000000000000000020 /* Errand */; };
+		E7A000000000000000000011 /* ErrandUI in Frameworks */ = {isa = PBXBuildFile; productRef = E7A000000000000000000021 /* ErrandUI */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -29,6 +30,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				E7A000000000000000000010 /* Errand in Frameworks */,
+				E7A000000000000000000011 /* ErrandUI in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -73,6 +75,7 @@
 			name = ErrandDeviceCheck;
 			packageProductDependencies = (
 				E7A000000000000000000020 /* Errand */,
+				E7A000000000000000000021 /* ErrandUI */,
 			);
 			productName = ErrandDeviceCheck;
 			productReference = E7A000000000000000000030 /* ErrandDeviceCheck.app */;
@@ -236,6 +239,10 @@
 		E7A000000000000000000020 /* Errand */ = {
 			isa = XCSwiftPackageProductDependency;
 			productName = Errand;
+		};
+		E7A000000000000000000021 /* ErrandUI */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = ErrandUI;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};
