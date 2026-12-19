@@ -64,5 +64,6 @@ jobs:
             -project Examples/ErrandDeviceCheck/ErrandDeviceCheck.xcodeproj \
             -scheme ErrandDeviceCheck \
             -destination "generic/platform=iOS Simulator" \
-            CODE_SIGNING_ALLOWED=NO \
-            SWIFT_TREAT_WARNINGS_AS_ERRORS=YES
+            CODE_SIGNING_ALLOWED=NO
+          # No SWIFT_TREAT_WARNINGS_AS_ERRORS here: Xcode 16 builds the local package with
+          # -suppress-warnings, which conflicts with it. The library's warnings are checked above.
