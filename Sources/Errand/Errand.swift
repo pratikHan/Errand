@@ -39,6 +39,7 @@ public actor Errand {
     private let clock: any WorkClock
     private let conditions: any DeviceConditionsMonitor
     private let lifecycle: any AppLifecycle
+    private let transfers: (any TransferClient)?
     private let maxConcurrentWork: Int
 
     private var startTask: Task<Void, any Error>?
@@ -64,6 +65,8 @@ public actor Errand {
     ///   - conditions: Reports network, power and storage, which work constraints are checked against.
     ///   - lifecycle: Reports when the app is in the foreground, where due work runs straight away.
     ///     Defaults to `SystemAppLifecycle` on iOS and visionOS; elsewhere the app counts as always active.
+    ///   - transfers: Runs upload and download work. Defaults to a background ``URLSessionTransferClient``
+    ///     on iOS and visionOS; pass `nil` to turn transfers off.
     ///   - maxConcurrentWork: How many workers may run at once.
     ///   - errorClassifier: Decides which thrown errors are retried.
     /// - Throws: An error if the store can't be opened.
@@ -74,12 +77,19 @@ public actor Errand {
         clock: any WorkClock = SystemWorkClock(),
         conditions: any DeviceConditionsMonitor = SystemConditionsMonitor(),
         lifecycle: any AppLifecycle = Errand.defaultLifecycle(),
+        transfers: (any TransferClient)? = Errand.defaultTransferClient(),
         maxConcurrentWork: Int = 4,
         errorClassifier: ErrorClassifier = .default
     ) throws {
         let store = try WorkStore(url: storeURL)
+        var workers = workers
+        if let transfers {
+            // An app worker with the same name wins; transfer work then runs on it.
+            try? workers.register { TransferWorker(client: transfers) }
+        }
         self.store = store
         self.registry = workers
+        self.transfers = transfers
         self.executor = WorkExecutor(
             store: store, registry: workers, clock: clock, errorClassifier: errorClassifier,
             conditions: { conditions.current }
@@ -111,6 +121,16 @@ public actor Errand {
         #endif
     }
 
+    /// The platform's transfer client: a background ``URLSessionTransferClient`` on iOS and visionOS, otherwise none.
+    @usableFromInline
+    static func defaultTransferClient() -> (any TransferClient)? {
+        #if os(iOS) || os(visionOS)
+        URLSessionTransferClient()
+        #else
+        nil
+        #endif
+    }
+
     // MARK: Lifecycle
 
     /// Registers Errand's background task handler with the backend.
@@ -127,6 +147,19 @@ public actor Errand {
             }
             Task { await self.run(task, in: window) }
         }
+    }
+
+    /// Hands the system's background `URLSession` events to Errand's transfer session.
+    ///
+    /// Call it from `application(_:handleEventsForBackgroundURLSession:completionHandler:)`.
+    ///
+    /// - Returns: `false` if the session isn't Errand's; then call `completionHandler` yourself.
+    public nonisolated func handleEventsForBackgroundURLSession(
+        _ identifier: String,
+        completionHandler: @escaping () -> Void
+    ) -> Bool {
+        guard let client = transfers as? URLSessionTransferClient else { return false }
+        return client.handleEvents(forBackgroundURLSession: identifier, completionHandler: completionHandler)
     }
 
     /// Recovers work interrupted by a crash or kill, asks for background time again,
@@ -213,6 +246,7 @@ public actor Errand {
         for id in cancelled {
             _ = try? await executor.cancel(id)
         }
+        await stopTransfers(for: cancelled)
         await scheduleBackgroundWork()
         return outcome
     }
@@ -231,6 +265,7 @@ public actor Errand {
         } catch WorkStoreError.notFound(let id) {
             throw ErrandError.notFound(id)
         }
+        if cancelled { await stopTransfers(for: [id]) }
         await scheduleBackgroundWork()
         return cancelled
     }
@@ -398,11 +433,25 @@ public actor Errand {
 
     private func cancel(_ records: [WorkRecord]) async throws -> Int {
         var count = 0
+        var cancelled: [WorkID] = []
         for record in records where !record.state.isFinished {
-            if try await executor.cancel(record.id) { count += 1 }
+            if try await executor.cancel(record.id) {
+                count += 1
+                cancelled.append(record.id)
+            }
         }
+        await stopTransfers(for: cancelled)
         await scheduleBackgroundWork()
         return count
+    }
+
+    /// Cancels the network transfers of cancelled transfer work, which would otherwise carry on in the background.
+    private func stopTransfers(for ids: [WorkID]) async {
+        guard let transfers else { return }
+        for id in ids {
+            guard let record = try? await store.record(id), record.request.workerName == TransferWorker.name else { continue }
+            await transfers.cancelTransfer(for: id)
+        }
     }
 
     /// Submits a request for each kind of window the waiting work needs, and cancels the rest.

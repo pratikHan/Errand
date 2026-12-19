@@ -22,4 +22,14 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         AppModel.shared.launch()
         return true
     }
+
+    func application(
+        _ application: UIApplication,
+        handleEventsForBackgroundURLSession identifier: String,
+        completionHandler: @escaping () -> Void
+    ) {
+        if !AppModel.shared.errand.handleEventsForBackgroundURLSession(identifier, completionHandler: completionHandler) {
+            completionHandler()
+        }
+    }
 }

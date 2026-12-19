@@ -47,6 +47,32 @@ errand.registerBackgroundTasks()        // before launch finishes
 Task { try await errand.start() }       // recover interrupted work, resubmit requests
 ```
 
+### Foreground
+
+While the app is active, due work runs straight away (up to `maxConcurrentWork` at a time). When the app goes to the background, work that's already running finishes on borrowed background time; everything else waits for a background task.
+
+### Uploads and downloads
+
+Transfers run on a background `URLSession`, so they keep going while the app is suspended:
+
+```swift
+try await errand.enqueue(try .upload(UploadWork(url: api, file: photoURL), constraints: [.network(.unmetered)]))
+try await errand.enqueue(try .download(DownloadWork(url: modelURL, destination: modelsDir.appending(path: "m.bin"))))
+```
+
+Forward the session's events from your app delegate:
+
+```swift
+func application(_ application: UIApplication, handleEventsForBackgroundURLSession identifier: String,
+                 completionHandler: @escaping () -> Void) {
+    if !errand.handleEventsForBackgroundURLSession(identifier, completionHandler: completionHandler) {
+        completionHandler()
+    }
+}
+```
+
+The work succeeds on a 2xx response, retries on 408, 429, 5xx or network errors, and fails otherwise; its output is a `TransferResult`.
+
 ### Simulating background launches
 
 `BGTaskScheduler` doesn't run tasks in the Simulator. On a device, pause in the debugger after enqueueing work and run:

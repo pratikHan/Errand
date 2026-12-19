@@ -1,4 +1,5 @@
 import Foundation
+@testable import Errand
 
 /// Lets a test wait until a worker reaches a point, then release it.
 final class Signal: Sendable {
@@ -69,4 +70,32 @@ func eventually(timeout: Duration = .seconds(5), _ condition: () async throws ->
         try? await Task.sleep(for: .milliseconds(2))
     }
     return try await condition()
+}
+
+/// A `TransferClient` whose responses each test scripts, recording what Errand asked of it.
+final class FakeTransferClient: TransferClient, @unchecked Sendable {
+    // @unchecked: `calls` and `cancelled` are only accessed under `lock`.
+    private let lock = NSLock()
+    private var calls: [WorkID] = []
+    private var cancelledIDs: [WorkID] = []
+    private let respond: @Sendable (Transfer) async throws -> TransferResult
+    /// Fires each time a transfer starts.
+    let started = Signal()
+
+    init(_ respond: @escaping @Sendable (Transfer) async throws -> TransferResult) {
+        self.respond = respond
+    }
+
+    var transferCalls: [WorkID] { lock.withLock { calls } }
+    var cancelled: [WorkID] { lock.withLock { cancelledIDs } }
+
+    func transfer(_ transfer: Transfer, for id: WorkID) async throws -> TransferResult {
+        lock.withLock { calls.append(id) }
+        started.fire()
+        return try await respond(transfer)
+    }
+
+    func cancelTransfer(for id: WorkID) async {
+        lock.withLock { cancelledIDs.append(id) }
+    }
 }

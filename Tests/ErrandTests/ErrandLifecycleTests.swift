@@ -49,12 +49,17 @@ private final class Device: Sendable {
     }
 
     /// Launches the app: a new `Errand` on the same store, with its tasks registered.
-    func launch(maxConcurrentWork: Int = 4, _ register: (inout WorkerRegistry) throws -> Void) throws -> Errand {
+    func launch(
+        maxConcurrentWork: Int = 4,
+        transfers: (any TransferClient)? = nil,
+        _ register: (inout WorkerRegistry) throws -> Void
+    ) throws -> Errand {
         var workers = WorkerRegistry()
         try register(&workers)
         let errand = try Errand(
             storeURL: store.url, workers: workers, backend: scheduler, clock: clock,
-            conditions: scheduler.conditions, lifecycle: lifecycle, maxConcurrentWork: maxConcurrentWork
+            conditions: scheduler.conditions, lifecycle: lifecycle, transfers: transfers,
+            maxConcurrentWork: maxConcurrentWork
         )
         errand.registerBackgroundTasks()
         return errand
@@ -696,5 +701,90 @@ private func step(_ tag: String, input: Int? = nil) throws -> WorkRequest {
         #expect(try await state(second, errand) == .enqueued)
         device.lifecycle.state = .active
         #expect(try await eventually { try await state(second, errand) == .succeeded })
+    }
+}
+
+@Suite(.timeLimit(.minutes(1))) struct ErrandTransferTests {
+    private let upload = UploadWork(url: URL(string: "https://example.com/photos")!, file: URL(fileURLWithPath: "/tmp/photo.jpg"))
+
+    @Test func uploadWorkRunsThroughTheTransferClient() async throws {
+        let device = Device()
+        let client = FakeTransferClient { _ in TransferResult(statusCode: 201, body: Data("id-42".utf8)) }
+        let errand = try device.launch(transfers: client) { _ in }
+        let id = try await errand.enqueue(try .upload(upload))
+
+        try await device.scheduler.runBackgroundTask(.processing)
+
+        let info = try #require(try await errand.info(for: id))
+        #expect(info.state == .succeeded)
+        #expect(try info.output?.decode(TransferResult.self).body == Data("id-42".utf8))
+        #expect(client.transferCalls == [id])
+    }
+
+    @Test(arguments: [(503, WorkState.enqueued), (404, .failed)])
+    func statusDecidesBetweenRetryAndFailure(status: Int, expected: WorkState) async throws {
+        let device = Device()
+        let client = FakeTransferClient { _ in TransferResult(statusCode: status) }
+        let errand = try device.launch(transfers: client) { _ in }
+        let id = try await errand.enqueue(try .upload(upload))
+
+        try await device.scheduler.runBackgroundTask(.processing)
+        #expect(try await errand.info(for: id)?.state == expected)
+    }
+
+    @Test func missingFileFailsTheWork() async throws {
+        let device = Device()
+        let client = FakeTransferClient { _ in throw TransferError.missingFile(URL(fileURLWithPath: "/tmp/photo.jpg")) }
+        let errand = try device.launch(transfers: client) { _ in }
+        let id = try await errand.enqueue(try .upload(upload))
+
+        try await device.scheduler.runBackgroundTask(.processing)
+        #expect(try await errand.info(for: id)?.state == .failed)
+    }
+
+    @Test func expiryLeavesTheTransferRunning() async throws {
+        let device = Device()
+        let client = FakeTransferClient { _ in
+            try await sleepUntilCancelled()
+            return TransferResult(statusCode: 200)
+        }
+        let errand = try device.launch(transfers: client) { _ in }
+        let id = try await errand.enqueue(try .upload(upload))
+
+        let window = Task { try await device.scheduler.runBackgroundTask(.processing) }
+        await client.started.wait()
+        device.scheduler.expireBackgroundTasks()
+
+        #expect(try await window.value.wasExpired)
+        #expect(try await errand.info(for: id)?.state == .enqueued)
+        #expect(client.cancelled.isEmpty)   // the network transfer carries on
+    }
+
+    @Test func cancellingTransferWorkCancelsTheTransfer() async throws {
+        let device = Device()
+        let client = FakeTransferClient { _ in
+            try await sleepUntilCancelled()
+            return TransferResult(statusCode: 200)
+        }
+        let errand = try device.launch(transfers: client) { _ in }
+        let id = try await errand.enqueue(try .upload(upload))
+        let other = try await errand.enqueue(try .upload(upload))
+        _ = try await errand.cancel(other)   // not started yet: still stopped, in case it was in flight
+
+        let window = Task { try await device.scheduler.runBackgroundTask(.processing) }
+        await client.started.wait()
+        #expect(try await errand.cancel(id))
+
+        _ = try await window.value
+        #expect(Set(client.cancelled) == [id, other])
+        #expect(try await errand.info(for: id)?.state == .cancelled)
+    }
+
+    @Test func withoutATransferClientTransferWorkIsRejected() async throws {
+        let device = Device()
+        let errand = try device.launch { _ in }
+        await #expect(throws: ErrandError.unknownWorker(TransferWorker.name)) {
+            try await errand.enqueue(try .upload(upload))
+        }
     }
 }
