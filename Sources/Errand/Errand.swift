@@ -16,7 +16,7 @@ public enum ErrandInfo {
 /// ```swift
 /// var workers = WorkerRegistry()
 /// try workers.register { CompressPhoto() }
-/// let errand = try Errand(workers: workers, backend: backend)
+/// let errand = try Errand(workers: workers)
 /// errand.registerBackgroundTasks()        // in didFinishLaunching
 /// Task { try await errand.start() }
 ///
@@ -53,7 +53,8 @@ public actor Errand {
     /// - Parameters:
     ///   - storeURL: Where to keep the database. Use the same URL on every launch.
     ///   - workers: Every worker any saved work may need. Register them all, every launch.
-    ///   - backend: The service that grants background time.
+    ///   - backend: The service that grants background time. Defaults to `BGTaskSchedulerBackend` on iOS
+    ///     and visionOS. macOS has no background backend yet, so there work only runs while the app does.
     ///   - clock: The source of the current time.
     ///   - conditions: Reports network, power and storage, which work constraints are checked against.
     ///   - maxConcurrentWork: How many workers may run at once.
@@ -62,7 +63,7 @@ public actor Errand {
     public init(
         storeURL: URL = Errand.defaultStoreURL,
         workers: WorkerRegistry,
-        backend: any SchedulerBackend,
+        backend: any SchedulerBackend = Errand.defaultBackend(),
         clock: any WorkClock = SystemWorkClock(),
         conditions: any DeviceConditionsMonitor = SystemConditionsMonitor(),
         maxConcurrentWork: Int = 4,
@@ -79,6 +80,16 @@ public actor Errand {
         self.clock = clock
         self.conditions = conditions
         self.maxConcurrentWork = max(maxConcurrentWork, 1)
+    }
+
+    /// The platform's background scheduler: `BGTaskSchedulerBackend` where `BGTaskScheduler` exists.
+    @usableFromInline
+    static func defaultBackend() -> any SchedulerBackend {
+        #if os(iOS) || os(visionOS)
+        BGTaskSchedulerBackend()
+        #else
+        NoBackgroundScheduler()
+        #endif
     }
 
     // MARK: Lifecycle
@@ -359,4 +370,18 @@ public enum ErrandError: Error, Sendable, Hashable {
     case periodicWorkInChain
     /// Appending after unfinished periodic work under this unique name would wait forever.
     case cannotAppendToPeriodicWork(String)
+}
+
+/// A backend for platforms with no background scheduler: requests are refused, so work only runs
+/// while the app is running.
+struct NoBackgroundScheduler: SchedulerBackend {
+    struct Unavailable: Error {}
+
+    func register(launchHandler: @escaping @Sendable (any BackgroundTask) -> Void) {}
+
+    func submit(_ request: BackgroundTaskRequest) throws {
+        throw Unavailable()
+    }
+
+    func cancel(_ kind: BackgroundTaskKind) {}
 }
