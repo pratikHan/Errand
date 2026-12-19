@@ -56,6 +56,14 @@ public final class ManualClock: WorkClock, @unchecked Sendable {
         }
     }
 
+    /// Suspends until the clock reaches `deadline`.
+    ///
+    /// - Throws: `CancellationError` if the task is cancelled first.
+    public func sleep(until deadline: Date) async throws {
+        await wait(until: deadline)
+        try Task.checkCancellation()
+    }
+
     private func update(_ change: (inout Date) -> Void) {
         let due = lock.withLock {
             change(&current)

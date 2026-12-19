@@ -38,11 +38,16 @@ public actor Errand {
     private let backend: any SchedulerBackend
     private let clock: any WorkClock
     private let conditions: any DeviceConditionsMonitor
+    private let lifecycle: any AppLifecycle
     private let maxConcurrentWork: Int
 
     private var startTask: Task<Void, any Error>?
     /// Stops running work whose constraints stop being met. Runs from ``start()`` until ``terminate()``.
     private var conditionsTask: Task<Void, Never>?
+    /// Follows the app between foreground and background. Runs from ``start()`` until ``terminate()``.
+    private var lifecycleTask: Task<Void, Never>?
+    /// The foreground loop, while the app is active.
+    private var foreground: ForegroundSession?
     private var isTerminated = false
     /// Bumped by each ``scheduleBackgroundWork()`` call, so a stale plan never replaces a newer one.
     private var scheduleVersion = 0
@@ -57,6 +62,8 @@ public actor Errand {
     ///     and visionOS. macOS has no background backend yet, so there work only runs while the app does.
     ///   - clock: The source of the current time.
     ///   - conditions: Reports network, power and storage, which work constraints are checked against.
+    ///   - lifecycle: Reports when the app is in the foreground, where due work runs straight away.
+    ///     Defaults to `SystemAppLifecycle` on iOS and visionOS; elsewhere the app counts as always active.
     ///   - maxConcurrentWork: How many workers may run at once.
     ///   - errorClassifier: Decides which thrown errors are retried.
     /// - Throws: An error if the store can't be opened.
@@ -66,6 +73,7 @@ public actor Errand {
         backend: any SchedulerBackend = Errand.defaultBackend(),
         clock: any WorkClock = SystemWorkClock(),
         conditions: any DeviceConditionsMonitor = SystemConditionsMonitor(),
+        lifecycle: any AppLifecycle = Errand.defaultLifecycle(),
         maxConcurrentWork: Int = 4,
         errorClassifier: ErrorClassifier = .default
     ) throws {
@@ -79,6 +87,7 @@ public actor Errand {
         self.backend = backend
         self.clock = clock
         self.conditions = conditions
+        self.lifecycle = lifecycle
         self.maxConcurrentWork = max(maxConcurrentWork, 1)
     }
 
@@ -89,6 +98,16 @@ public actor Errand {
         BGTaskSchedulerBackend()
         #else
         NoBackgroundScheduler()
+        #endif
+    }
+
+    /// The platform's app lifecycle: `SystemAppLifecycle` where `UIApplication` exists, otherwise always active.
+    @usableFromInline
+    static func defaultLifecycle() -> any AppLifecycle {
+        #if os(iOS) || os(visionOS)
+        SystemAppLifecycle()
+        #else
+        AlwaysActiveLifecycle()
         #endif
     }
 
@@ -111,7 +130,8 @@ public actor Errand {
     }
 
     /// Recovers work interrupted by a crash or kill, asks for background time again,
-    /// and starts watching device conditions.
+    /// and starts watching device conditions and the app's state. While the app is active,
+    /// due work runs straight away.
     ///
     /// Call this on every launch. Force-quitting an app makes the system drop its pending requests,
     /// so they're submitted again here. Safe to call more than once; recovery only happens the first time.
@@ -129,6 +149,7 @@ public actor Errand {
             throw error
         }
         watchConditions()
+        watchLifecycle()
         await scheduleBackgroundWork()
     }
 
@@ -267,6 +288,10 @@ public actor Errand {
     package func terminate() async {
         isTerminated = true
         conditionsTask?.cancel()
+        lifecycleTask?.cancel()
+        foreground?.window.close()
+        foreground?.wake.fire()
+        foreground = nil
         await executor.terminate()
         await store.close()
     }
@@ -311,11 +336,64 @@ public actor Errand {
         guard conditionsTask == nil else { return }
         // Subscribe now, so no change between here and the task starting is missed.
         let updates = conditions.updates()
-        conditionsTask = Task { [executor] in
+        conditionsTask = Task { [weak self, executor] in
             for await conditions in updates {
                 _ = try? await executor.stopWork(unmetIn: conditions)
+                // Work that was waiting for these conditions may be able to start now.
+                await self?.wakeForeground()
             }
         }
+    }
+
+    /// Runs work in the foreground while the app is active.
+    private func watchLifecycle() {
+        guard lifecycleTask == nil else { return }
+        // Subscribe before reading the current state, so no change in between is missed.
+        let updates = lifecycle.stateUpdates()
+        lifecycleTask = Task { [weak self, lifecycle] in
+            await self?.apply(await lifecycle.currentState())
+            for await state in updates {
+                await self?.apply(state)
+            }
+        }
+    }
+
+    private func apply(_ state: AppState) async {
+        guard !isTerminated else { return }
+        switch state {
+        case .active:
+            guard foreground == nil else { return }
+            let window = WorkWindow()
+            let wake = WakeSignal()
+            let task = Task { [maxConcurrentWork, executor] in
+                _ = try? await executor.runContinuously(maxConcurrent: maxConcurrentWork, in: window, wake: wake)
+            }
+            foreground = ForegroundSession(window: window, wake: wake, task: task)
+        case .background:
+            guard let session = foreground else { return }
+            foreground = nil
+            await finishInBackground(session)
+        }
+    }
+
+    /// Lets work started in the foreground finish on borrowed background time, then asks for background windows.
+    private func finishInBackground(_ session: ForegroundSession) async {
+        let window = session.window
+        let token = await lifecycle.beginBackgroundTime { [executor] in
+            window.close()
+            Task { _ = try? await executor.expire(window) }
+        }
+        window.close()
+        session.wake.fire()
+        Task { [weak self, lifecycle] in
+            await session.task.value
+            await self?.scheduleBackgroundWork()
+            if let token { await lifecycle.endBackgroundTime(token) }
+        }
+    }
+
+    private func wakeForeground() {
+        foreground?.wake.fire()
     }
 
     private func cancel(_ records: [WorkRecord]) async throws -> Int {
@@ -332,6 +410,8 @@ public actor Errand {
     /// Failures are ignored: the work is saved either way and runs at the next chance,
     /// and the next enqueue, cancel or window tries again.
     private func scheduleBackgroundWork() async {
+        // The queue may have changed: let the foreground loop look again.
+        wakeForeground()
         scheduleVersion += 1
         let version = scheduleVersion
         guard !isTerminated else { return }
@@ -384,4 +464,11 @@ struct NoBackgroundScheduler: SchedulerBackend {
     }
 
     func cancel(_ kind: BackgroundTaskKind) {}
+}
+
+/// One stretch of foreground execution, from becoming active until going to the background.
+private struct ForegroundSession: Sendable {
+    let window: WorkWindow
+    let wake: WakeSignal
+    let task: Task<Void, Never>
 }

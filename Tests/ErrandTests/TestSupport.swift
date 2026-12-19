@@ -59,3 +59,14 @@ struct TemporaryStore {
         try? FileManager.default.removeItem(at: directory)
     }
 }
+
+/// Polls `condition` until it's true or `timeout` passes, for work that happens in the background.
+func eventually(timeout: Duration = .seconds(5), _ condition: () async throws -> Bool) async rethrows -> Bool {
+    let clock = ContinuousClock()
+    let deadline = clock.now + timeout
+    while clock.now < deadline {
+        if try await condition() { return true }
+        try? await Task.sleep(for: .milliseconds(2))
+    }
+    return try await condition()
+}

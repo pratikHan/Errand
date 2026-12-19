@@ -563,3 +563,101 @@ extension WorkExecutorTests {
         #expect(try await run.value == [needsWiFi: .expired, anyNetwork: .expired])
     }
 }
+
+extension WorkExecutorTests {
+    // MARK: Foreground loop
+
+    private func state(_ id: WorkID, _ harness: Harness) async throws -> WorkState {
+        try await harness.record(id).state
+    }
+
+    @Test func foregroundLoopRunsWorkAsItArrivesAndFallsDue() async throws {
+        let harness = try Harness { _ in .success }
+        let window = WorkWindow()
+        let wake = WakeSignal()
+        let loop = Task { try await harness.executor.runContinuously(in: window, wake: wake) }
+
+        let now = try await harness.enqueue()
+        wake.fire()
+        #expect(try await eventually { try await state(now, harness) == .succeeded })
+
+        let later = try await harness.enqueue(delay: .seconds(60))
+        wake.fire()
+        try await Task.sleep(for: .milliseconds(20))
+        #expect(try await state(later, harness) == .enqueued)
+        harness.clock.advance(by: .seconds(60))   // no wake needed: the loop sleeps until it's due
+        #expect(try await eventually { try await state(later, harness) == .succeeded })
+
+        window.close()
+        wake.fire()
+        try await loop.value
+    }
+
+    @Test func foregroundLoopStartsNewWorkWhileLongWorkRuns() async throws {
+        let release = Signal()
+        let harness = try Harness { context in
+            if context.tags.contains("long") { await release.wait() }
+            return .success
+        }
+        let window = WorkWindow()
+        let wake = WakeSignal()
+        let loop = Task { try await harness.executor.runContinuously(maxConcurrent: 2, in: window, wake: wake) }
+        let long = try await harness.enqueue(WorkRequest(workerName: ScriptedWorker.name, tags: ["long"]))
+        wake.fire()
+        #expect(try await eventually { try await state(long, harness) == .running })
+
+        let quick = try await harness.enqueue()
+        wake.fire()
+        #expect(try await eventually { try await state(quick, harness) == .succeeded })
+        #expect(try await state(long, harness) == .running)
+
+        // Closing the window lets running work finish but starts nothing new.
+        window.close()
+        wake.fire()
+        let afterClose = try await harness.enqueue()
+        release.fire()
+        try await loop.value
+        #expect(try await state(long, harness) == .succeeded)
+        #expect(try await state(afterClose, harness) == .enqueued)
+    }
+
+    @Test func foregroundLoopKeepsToTheConcurrencyLimit() async throws {
+        let gauge = Gauge()
+        let harness = try Harness { _ in
+            await gauge.enter()
+            try await Task.sleep(for: .milliseconds(5))
+            await gauge.leave()
+            return .success
+        }
+        var ids: [WorkID] = []
+        for _ in 0..<12 { ids.append(try await harness.enqueue()) }
+        let window = WorkWindow()
+        let wake = WakeSignal()
+        let loop = Task { try await harness.executor.runContinuously(maxConcurrent: 3, in: window, wake: wake) }
+
+        #expect(try await eventually { try await harness.store.count(in: .succeeded) == 12 })
+        #expect(await gauge.peak == 3)
+        window.close()
+        wake.fire()
+        try await loop.value
+    }
+
+    @Test func foregroundLoopWaitsForConstraintsUntilWoken() async throws {
+        let harness = try Harness { _ in .success }
+        harness.conditions.current = DeviceConditions(network: .metered)
+        let id = try await harness.enqueue(WorkRequest(workerName: ScriptedWorker.name, constraints: [.network(.unmetered)]))
+        let window = WorkWindow()
+        let wake = WakeSignal()
+        let loop = Task { try await harness.executor.runContinuously(in: window, wake: wake) }
+
+        try await Task.sleep(for: .milliseconds(20))
+        #expect(try await state(id, harness) == .enqueued)
+        harness.conditions.current = DeviceConditions()
+        wake.fire()
+        #expect(try await eventually { try await state(id, harness) == .succeeded })
+
+        window.close()
+        wake.fire()
+        try await loop.value
+    }
+}

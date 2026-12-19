@@ -12,7 +12,7 @@ public final class SimulatedConditions: DeviceConditionsMonitor, @unchecked Send
     // @unchecked: `conditions` is only accessed under `lock`.
     private let lock = NSLock()
     private var conditions: DeviceConditions
-    private let broadcaster = ConditionsBroadcaster()
+    private let broadcaster = Broadcaster<DeviceConditions>()
 
     /// Creates simulated conditions. The default is an ideal device: unmetered network, charging, nothing low.
     public init(_ conditions: DeviceConditions = DeviceConditions()) {

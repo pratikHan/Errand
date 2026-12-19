@@ -55,3 +55,23 @@ extension ManualClockTests {
         #expect(clock.now == Date(timeIntervalSinceReferenceDate: 0))
     }
 }
+
+extension ManualClockTests {
+    @Test func sleepThrowsWhenCancelled() async {
+        let clock = ManualClock(now: Date(timeIntervalSinceReferenceDate: 0))
+        let sleeper = Task { try await clock.sleep(until: .distantFuture) }
+        sleeper.cancel()
+        await #expect(throws: CancellationError.self) { try await sleeper.value }
+    }
+
+    @Test func sleepReturnsWhenTheClockGetsThere() async throws {
+        let clock = ManualClock(now: Date(timeIntervalSinceReferenceDate: 0))
+        let sleeper = Task { try await clock.sleep(until: Date(timeIntervalSinceReferenceDate: 5)) }
+        while true {
+            clock.advance(by: .seconds(1))
+            await Task.yield()
+            if clock.now >= Date(timeIntervalSinceReferenceDate: 5) { break }
+        }
+        try await sleeper.value
+    }
+}

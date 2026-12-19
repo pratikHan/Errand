@@ -37,6 +37,7 @@ private struct ScriptedWorker: Worker {
 private final class Device: Sendable {
     let clock = ManualClock()
     let scheduler: SimulatedScheduler
+    let lifecycle = SimulatedLifecycle()
     let store = TemporaryStore()
 
     init() {
@@ -53,7 +54,7 @@ private final class Device: Sendable {
         try register(&workers)
         let errand = try Errand(
             storeURL: store.url, workers: workers, backend: scheduler, clock: clock,
-            conditions: scheduler.conditions, maxConcurrentWork: maxConcurrentWork
+            conditions: scheduler.conditions, lifecycle: lifecycle, maxConcurrentWork: maxConcurrentWork
         )
         errand.registerBackgroundTasks()
         return errand
@@ -588,5 +589,112 @@ private func step(_ tag: String, input: Int? = nil) throws -> WorkRequest {
         try await device.scheduler.runBackgroundTask(.processing)
         #expect(try await errand.info(for: id)?.state == .succeeded)
         #expect(await processed.value == Array(0..<10))
+    }
+}
+
+@Suite(.timeLimit(.minutes(1))) struct ErrandForegroundTests {
+    private func state(_ id: WorkID, _ errand: Errand) async throws -> WorkState? {
+        try await errand.info(for: id)?.state
+    }
+
+    @Test func activeAppRunsWorkStraightAway() async throws {
+        let device = Device()
+        device.lifecycle.state = .active
+        let errand = try device.launch { _ in .success }
+        try await errand.start()
+
+        let id = try await errand.enqueue(WorkRequest(ScriptedWorker.self))
+        #expect(try await eventually { try await state(id, errand) == .succeeded })
+    }
+
+    @Test func becomingActiveRunsWaitingWork() async throws {
+        let device = Device()
+        let errand = try device.launch { _ in .success }
+        try await errand.start()
+        let id = try await errand.enqueue(WorkRequest(ScriptedWorker.self))
+        try await Task.sleep(for: .milliseconds(20))
+        #expect(try await state(id, errand) == .enqueued)
+
+        device.lifecycle.state = .active
+        #expect(try await eventually { try await state(id, errand) == .succeeded })
+    }
+
+    @Test func delayedWorkRunsInTheForegroundWhenDue() async throws {
+        let device = Device()
+        device.lifecycle.state = .active
+        let errand = try device.launch { _ in .success }
+        try await errand.start()
+        let id = try await errand.enqueue(WorkRequest(ScriptedWorker.self, initialDelay: .seconds(60)))
+        try await Task.sleep(for: .milliseconds(20))
+        #expect(try await state(id, errand) == .enqueued)
+
+        device.clock.advance(by: .seconds(60))
+        #expect(try await eventually { try await state(id, errand) == .succeeded })
+    }
+
+    @Test func goingToTheBackgroundFinishesRunningWorkOnBorrowedTime() async throws {
+        let device = Device()
+        device.lifecycle.state = .active
+        let started = Signal()
+        let release = Signal()
+        let errand = try device.launch { context in
+            if context.tags.contains("long") {
+                started.fire()
+                await release.wait()
+            }
+            return .success
+        }
+        try await errand.start()
+        let long = try await errand.enqueue(WorkRequest(ScriptedWorker.self, tags: ["long"]))
+        await started.wait()
+
+        device.lifecycle.state = .background
+        #expect(await eventually { device.lifecycle.activeBackgroundTime.count == 1 })
+        let waiting = try await errand.enqueue(WorkRequest(ScriptedWorker.self))   // not started in the background
+
+        release.fire()
+        #expect(await eventually { device.lifecycle.endedBackgroundTime.count == 1 })
+        #expect(try await state(long, errand) == .succeeded)
+        #expect(try await state(waiting, errand) == .enqueued)
+        #expect(device.scheduler.pendingRequests.count == 2)   // left for a background window
+    }
+
+    @Test func runningOutOfBorrowedTimeRequeuesRunningWork() async throws {
+        let device = Device()
+        device.lifecycle.state = .active
+        let started = Signal()
+        let errand = try device.launch { _ in
+            started.fire()
+            try await sleepUntilCancelled()
+            return .success
+        }
+        try await errand.start()
+        let id = try await errand.enqueue(WorkRequest(ScriptedWorker.self))
+        await started.wait()
+
+        device.lifecycle.state = .background
+        #expect(await eventually { device.lifecycle.activeBackgroundTime.count == 1 })
+        device.lifecycle.expireBackgroundTime()
+
+        #expect(await eventually { device.lifecycle.endedBackgroundTime.count == 1 })
+        #expect(try await state(id, errand) == .enqueued)
+        #expect(try await errand.info(for: id)?.runAttemptCount == 1)
+    }
+
+    @Test func comingBackToTheForegroundResumesWork() async throws {
+        let device = Device()
+        device.lifecycle.state = .active
+        let errand = try device.launch { _ in .success }
+        try await errand.start()
+        let first = try await errand.enqueue(WorkRequest(ScriptedWorker.self))
+        #expect(try await eventually { try await state(first, errand) == .succeeded })   // the foreground is running
+        device.lifecycle.state = .background
+        #expect(await eventually { device.lifecycle.endedBackgroundTime.count == 1 })
+
+        let second = try await errand.enqueue(WorkRequest(ScriptedWorker.self))
+        try await Task.sleep(for: .milliseconds(20))
+        #expect(try await state(second, errand) == .enqueued)
+        device.lifecycle.state = .active
+        #expect(try await eventually { try await state(second, errand) == .succeeded })
     }
 }

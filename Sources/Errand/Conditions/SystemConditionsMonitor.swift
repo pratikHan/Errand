@@ -33,7 +33,7 @@ public final class SystemConditionsMonitor: DeviceConditionsMonitor, @unchecked 
     private let pathMonitor = NWPathMonitor()
     private let volumeURL: URL
     private let lowStorageThreshold: Int64
-    private let broadcaster = ConditionsBroadcaster()
+    private let broadcaster = Broadcaster<DeviceConditions>()
 
     /// Starts watching.
     ///

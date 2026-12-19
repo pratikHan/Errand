@@ -37,9 +37,9 @@ import Testing
     }
 }
 
-@Suite(.timeLimit(.minutes(1))) struct ConditionsBroadcasterTests {
+@Suite(.timeLimit(.minutes(1))) struct BroadcasterTests {
     @Test func everyStreamGetsEachChange() async {
-        let broadcaster = ConditionsBroadcaster()
+        let broadcaster = Broadcaster<DeviceConditions>()
         let first = broadcaster.stream()
         let second = broadcaster.stream()
         let offline = DeviceConditions(network: .offline)
@@ -52,7 +52,7 @@ import Testing
     }
 
     @Test func slowStreamsKeepOnlyTheLatest() async {
-        let broadcaster = ConditionsBroadcaster()
+        let broadcaster = Broadcaster<DeviceConditions>()
         let stream = broadcaster.stream()
         broadcaster.send(DeviceConditions(network: .offline))
         broadcaster.send(DeviceConditions(network: .metered))

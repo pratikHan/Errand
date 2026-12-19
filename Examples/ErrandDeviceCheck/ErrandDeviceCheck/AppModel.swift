@@ -22,7 +22,13 @@ final class AppModel: ObservableObject {
         try! workers.register { Echo() }
         try! workers.register { Doubler() }
         try! workers.register { Slow() }
-        errand = try! Errand(workers: workers, backend: backend)
+        // The self-test checks background windows, so it keeps work out of the foreground.
+        let isSelfTest = arguments.contains("-selfTest")
+        errand = try! Errand(
+            workers: workers,
+            backend: backend,
+            lifecycle: isSelfTest ? BackgroundOnlyLifecycle() : SystemAppLifecycle()
+        )
         errand.registerBackgroundTasks()
         Log.write("launched \(arguments.dropFirst().joined(separator: " "))")
 
@@ -66,4 +72,12 @@ final class AppModel: ObservableObject {
         }
         scheduler.perform(selector, with: backend.identifier(for: kind))
     }
+}
+
+/// Reports the app as always in the background, so work only runs in background task windows.
+struct BackgroundOnlyLifecycle: AppLifecycle {
+    func currentState() async -> AppState { .background }
+    func stateUpdates() -> AsyncStream<AppState> { AsyncStream { _ in } }
+    func beginBackgroundTime(expirationHandler: @escaping @Sendable () -> Void) async -> BackgroundTimeToken? { nil }
+    func endBackgroundTime(_ token: BackgroundTimeToken) async {}
 }

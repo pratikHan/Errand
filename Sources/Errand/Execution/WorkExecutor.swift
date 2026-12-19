@@ -222,6 +222,67 @@ package actor WorkExecutor {
         return outcomes
     }
 
+    /// Runs work for as long as `window` stays open, as it becomes due: the foreground loop.
+    ///
+    /// Free slots (up to `maxConcurrent`) are filled whenever work finishes, `wake` fires (call it after
+    /// enqueueing, cancelling or a change in conditions), or the next delayed work falls due on the clock.
+    /// Work whose constraints aren't met is left waiting until the next wake.
+    ///
+    /// Once `window` closes no new work starts; this returns when the work already running has finished
+    /// (or been stopped with ``expire(_:)``). Fire `wake` after closing it so an idle loop notices.
+    package func runContinuously(maxConcurrent: Int = 4, in window: WorkWindow, wake: WakeSignal) async throws {
+        let maxConcurrent = max(maxConcurrent, 1)
+        try await withThrowingTaskGroup(of: LoopEvent.self) { group in
+            // Started by this loop and not finished yet. `claimed` lags until each child task begins.
+            var launched: Set<WorkID> = []
+            var isWaiting = false
+            while true {
+                let isOpen = !isTerminated && !window.isClosed
+                if isOpen {
+                    var skipped: Set<WorkID> = []
+                    while launched.count < maxConcurrent, !isTerminated, !window.isClosed {
+                        let limit = maxConcurrent + launched.count + skipped.count + claimed.count
+                        let due = try await store.dueRecords(at: clock.now, limit: limit)
+                        let skip = launched.union(skipped).union(claimed)
+                        let fresh = due.filter { !skip.contains($0.id) }
+                        guard !fresh.isEmpty else { break }
+                        let conditions = conditions()
+                        for record in fresh where launched.count < maxConcurrent {
+                            let id = record.id
+                            guard record.request.constraints.isSatisfied(by: conditions) else {
+                                skipped.insert(id)
+                                continue
+                            }
+                            launched.insert(id)
+                            let generation = generation
+                            group.addTask {
+                                // A store error for one run must not stop the loop; the run is retried later.
+                                _ = try? await self.execute(id, generation: generation, window: window)
+                                return .finished(id)
+                            }
+                        }
+                    }
+                    if !isWaiting {
+                        let next = try await store.earliestNextRunAt(after: clock.now)
+                        group.addTask { [clock] in
+                            await Self.waitForWake(wake, clock: clock, until: next)
+                            return .wake
+                        }
+                        isWaiting = true
+                    }
+                } else if launched.isEmpty {
+                    break
+                }
+                guard let event = try await group.next() else { break }
+                switch event {
+                case .finished(let id): launched.remove(id)
+                case .wake: isWaiting = false
+                }
+            }
+            group.cancelAll()
+        }
+    }
+
     /// Stops every running worker because background time is up, and puts its work back in the queue.
     ///
     /// Call this from the system's expiration handler. The store is updated before this returns,
@@ -286,6 +347,23 @@ package actor WorkExecutor {
     }
 
     // MARK: Private
+
+    private enum LoopEvent: Sendable {
+        case finished(WorkID)
+        case wake
+    }
+
+    /// Returns when `wake` fires or the clock reaches `deadline`, whichever is first.
+    private static func waitForWake(_ wake: WakeSignal, clock: any WorkClock, until deadline: Date?) async {
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask { await wake.wait() }
+            if let deadline {
+                group.addTask { try? await clock.sleep(until: deadline) }
+            }
+            await group.next()
+            group.cancelAll()
+        }
+    }
 
     private func expireRuns(where matches: (ActiveRun) -> Bool) async throws -> [WorkID] {
         guard !isTerminated else { return [] }

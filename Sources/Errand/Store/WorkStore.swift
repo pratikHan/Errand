@@ -379,6 +379,16 @@ package actor WorkStore {
             .first ?? nil
     }
 
+    /// The earliest `nextRunAt` of any `enqueued` record that is later than `now`, or `nil` if there's none.
+    /// Foreground execution sleeps until then.
+    package func earliestNextRunAt(after now: Date) throws -> Date? {
+        try db.prepare("SELECT MIN(next_run_at) FROM work WHERE state = ? AND next_run_at > ?")
+            .query(.text(WorkState.enqueued.rawValue), .date(now)) { row in
+                row.isNull(0) ? nil : Date(timeIntervalSinceReferenceDate: row.real(0))
+            }
+            .first ?? nil
+    }
+
     /// How many records there are, optionally only those in `state`.
     package func count(in state: WorkState? = nil) throws -> Int {
         let counts = if let state {
