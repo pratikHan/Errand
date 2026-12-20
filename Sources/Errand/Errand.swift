@@ -6,7 +6,7 @@ import Foundation
 /// whenever the system allows and never loses it, but it does not promise exact timing.
 public enum ErrandInfo {
     /// The library's semantic version.
-    public static let version = "0.0.1"
+    public static let version = "0.1.0"
 }
 
 /// The entry point: enqueue durable work and let Errand run it whenever the system grants time.

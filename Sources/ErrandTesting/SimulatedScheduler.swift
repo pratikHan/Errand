@@ -1,7 +1,7 @@
 import Errand
 import Foundation
 
-/// A ``SchedulerBackend`` for tests that grants background windows when you ask it to.
+/// A `SchedulerBackend` for tests that grants background windows when you ask it to.
 ///
 /// It behaves like `BGTaskScheduler` where that matters for correctness:
 /// - A window only starts for a pending request, not before its `earliestBeginDate`,
@@ -107,8 +107,10 @@ public final class SimulatedScheduler: SchedulerBackend, @unchecked Sendable {
 
     /// Grants a window of `kind` for its ``typicalDuration(of:)`` and waits until the app completes it.
     ///
-    /// - Parameter ignoringEarliestBeginDate: Start the window even if the request isn't due yet,
-    ///   like the LLDB command that simulates a launch.
+    /// - Parameters:
+    ///   - kind: The kind of window to grant. The app must have submitted a request for it.
+    ///   - ignoringEarliestBeginDate: Start the window even if the request isn't due yet,
+    ///     like the LLDB command that simulates a launch.
     /// - Throws: ``SimulatedSchedulerError`` if the system wouldn't start this window now.
     @discardableResult
     public func runBackgroundTask(
@@ -121,6 +123,7 @@ public final class SimulatedScheduler: SchedulerBackend, @unchecked Sendable {
     /// Grants a window of `kind` and waits until the app completes it.
     ///
     /// - Parameters:
+    ///   - kind: The kind of window to grant. The app must have submitted a request for it.
     ///   - duration: How long the window lasts on the ``ManualClock``, or `nil` for no limit.
     ///     When the clock reaches the end, the window expires.
     ///   - ignoringEarliestBeginDate: Start the window even if the request isn't due yet,

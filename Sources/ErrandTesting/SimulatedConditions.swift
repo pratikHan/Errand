@@ -1,7 +1,7 @@
 import Errand
 import Foundation
 
-/// A ``DeviceConditionsMonitor`` whose conditions you set in tests.
+/// A `DeviceConditionsMonitor` whose conditions you set in tests.
 ///
 /// ```swift
 /// let conditions = SimulatedConditions()

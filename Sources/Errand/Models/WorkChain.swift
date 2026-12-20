@@ -70,7 +70,7 @@ public enum ChainFailurePolicy: String, Sendable, Hashable, Codable, CaseIterabl
     case runDependents
 }
 
-/// What ``Errand/enqueueUnique(_:policy:_:)`` does when unfinished work already has the name.
+/// What ``Errand/enqueueUnique(_:policy:_:)-(_,_,WorkChain)`` does when unfinished work already has the name.
 public enum ExistingWorkPolicy: String, Sendable, Hashable, Codable, CaseIterable {
     /// Keep the existing work and drop the new work.
     case keep
@@ -80,7 +80,7 @@ public enum ExistingWorkPolicy: String, Sendable, Hashable, Codable, CaseIterabl
     case append
 }
 
-/// What ``Errand/enqueueUnique(_:policy:_:)`` did.
+/// What ``Errand/enqueueUnique(_:policy:_:)-(_,_,WorkChain)`` did.
 public enum UniqueWorkOutcome: Sendable, Hashable {
     /// No unfinished work had the name, so the new work was enqueued.
     case enqueued

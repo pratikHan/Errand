@@ -1,7 +1,7 @@
 import Errand
 import Foundation
 
-/// A ``WorkClock`` that only moves when you tell it to.
+/// A `WorkClock` that only moves when you tell it to.
 ///
 /// ```swift
 /// let clock = ManualClock()

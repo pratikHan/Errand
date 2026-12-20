@@ -53,16 +53,20 @@ jobs:
       - name: Test
         run: xcodebuild test -scheme Errand-Package -destination "id=$SIMULATOR_UDID"
 
-  example:
-    name: Build ErrandDeviceCheck (iOS Simulator)
+  examples:
+    name: Build ${{ matrix.app }} (iOS Simulator)
     runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [ErrandDeviceCheck, PhotoBackup]
     steps:
       - uses: actions/checkout@v4
       - name: Build
         run: |
           xcodebuild build \
-            -project Examples/ErrandDeviceCheck/ErrandDeviceCheck.xcodeproj \
-            -scheme ErrandDeviceCheck \
+            -project Examples/${{ matrix.app }}/${{ matrix.app }}.xcodeproj \
+            -scheme ${{ matrix.app }} \
             -destination "generic/platform=iOS Simulator" \
             CODE_SIGNING_ALLOWED=NO
           # No SWIFT_TREAT_WARNINGS_AS_ERRORS here: Xcode 16 builds the local package with

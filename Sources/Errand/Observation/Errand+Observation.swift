@@ -69,7 +69,9 @@ extension Errand {
     /// This drives Errand's own window handling: recovery, running due work, expiry and resubmitting requests.
     /// It doesn't involve `BGTaskScheduler`; for that, use the debugger commands in the README.
     ///
-    /// - Parameter duration: Expire the window after this long on Errand's clock, or `nil` for no limit.
+    /// - Parameters:
+    ///   - kind: The kind of window to simulate.
+    ///   - duration: Expire the window after this long on Errand's clock, or `nil` for no limit.
     /// - Returns: The `success` value Errand reported for the window: `false` if it expired or failed.
     @discardableResult
     public func simulateBackgroundLaunch(_ kind: BackgroundTaskKind, duration: Duration? = nil) async -> Bool {

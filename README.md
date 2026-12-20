@@ -4,26 +4,48 @@
 
 Durable, constraint-aware background work for iOS, like Android's WorkManager, built on Swift concurrency.
 
-> 🚧 **Work in progress** — not ready for production use yet.
+Enqueue work with constraints, retries and chains. Errand saves it to disk at once, runs it whenever iOS allows
+(in the foreground, in background refresh and processing windows, and on a background `URLSession` for transfers),
+checkpoints long jobs, and makes all of it testable.
+
+> **Early release (0.1).** The API may still change before 1.0.
+
+## Features
+
+- **Durable:** every request, state change and checkpoint is in SQLite before the call returns. Nothing is lost to crashes or kills.
+- **Constraints:** network (any / unmetered), charging, battery not low, storage not low. Checked before every run; running work stops if they're lost.
+- **Retries:** linear or exponential backoff with jitter, max attempts and max age. A pluggable classifier decides which errors are permanent.
+- **Chains:** `WorkChain(a).then(b).then([c, d]).then(e)`, with outputs passed on as inputs and a configurable failure policy.
+- **Unique work:** `keep`, `replace` or `append` by name.
+- **Checkpoints:** long work resumes where it stopped when background time runs out.
+- **Foreground and background:** runs straight away while the app is active, and multiplexes everything onto one refresh and one processing `BGTaskScheduler` task otherwise.
+- **Uploads and downloads** on a background `URLSession` that outlive the app.
+- **Observation:** `AsyncStream`s per job, tag or unique name, `@Observable` and `ObservableObject` models, and a SwiftUI debug inspector.
+- **Testable:** a simulated scheduler, manual clock, and simulated network and app lifecycle in `ErrandTesting`.
+- Swift 6 strict concurrency, an actor-based core, and no third-party dependencies.
 
 ## Requirements
 
-- iOS 16+ / iPadOS 16+ / visionOS 1+
-- Swift 6 (strict concurrency)
+- iOS 16+, iPadOS 16+ or visionOS 1+ (macOS builds for testing; no macOS background backend yet)
+- Swift 6 / Xcode 16+
 
 ## Installation
 
-Coming soon (Swift Package Manager).
+Swift Package Manager:
 
-The package has two products:
+```swift
+.package(url: "https://github.com/pratikHan/Errand.git", from: "0.1.0")
+```
 
-- `Errand`: the library.
-- `ErrandTesting`: a test kit (simulated scheduler, controllable clock) for your own tests.
-- `ErrandUI`: `ErrandInspector`, a SwiftUI debug screen.
+| Product | Use |
+|---------|-----|
+| `Errand` | The library. |
+| `ErrandTesting` | Test doubles for your test target: simulated scheduler, clock, conditions and lifecycle. |
+| `ErrandUI` | `ErrandInspector`, a SwiftUI debug screen. |
 
-## App setup (iOS / visionOS)
+## Quick start
 
-Errand runs all work through two `BGTaskScheduler` identifiers, `<bundle ID>.errand.refresh` and `<bundle ID>.errand.processing`. In your app's Info.plist:
+**1. Info.plist**: Errand uses two task identifiers derived from your bundle ID.
 
 ```xml
 <key>BGTaskSchedulerPermittedIdentifiers</key>
@@ -38,30 +60,31 @@ Errand runs all work through two `BGTaskScheduler` identifiers, `<bundle ID>.err
 </array>
 ```
 
-Then, in `application(_:didFinishLaunchingWithOptions:)`:
+**2. A worker.** Make it safe to run twice, and checkpoint long loops.
+
+```swift
+struct CompressPhoto: Worker {
+    static let name = "compress-photo"
+
+    func run(_ context: WorkContext) async throws -> WorkResult {
+        let photo = try context.input(PhotoRef.self)
+        let output = try await Compressor.compress(photo)
+        return .success(output)              // becomes the next step's input in a chain
+    }
+}
+```
+
+**3. Set up at launch** (in `application(_:didFinishLaunchingWithOptions:)`):
 
 ```swift
 var workers = WorkerRegistry()
 try workers.register { CompressPhoto() }
-let errand = try Errand(workers: workers)
-errand.registerBackgroundTasks()        // before launch finishes
-Task { try await errand.start() }       // recover interrupted work, resubmit requests
+errand = try Errand(workers: workers)
+errand.registerBackgroundTasks()            // before launch finishes
+Task { try await errand.start() }           // recover interrupted work, ask for background time
 ```
 
-### Foreground
-
-While the app is active, due work runs straight away (up to `maxConcurrentWork` at a time). When the app goes to the background, work that's already running finishes on borrowed background time; everything else waits for a background task.
-
-### Uploads and downloads
-
-Transfers run on a background `URLSession`, so they keep going while the app is suspended:
-
-```swift
-try await errand.enqueue(try .upload(UploadWork(url: api, file: photoURL), constraints: [.network(.unmetered)]))
-try await errand.enqueue(try .download(DownloadWork(url: modelURL, destination: modelsDir.appending(path: "m.bin"))))
-```
-
-Forward the session's events from your app delegate:
+If you use uploads or downloads, forward the background session events too:
 
 ```swift
 func application(_ application: UIApplication, handleEventsForBackgroundURLSession identifier: String,
@@ -72,35 +95,76 @@ func application(_ application: UIApplication, handleEventsForBackgroundURLSessi
 }
 ```
 
-The work succeeds on a 2xx response, retries on 408, 429, 5xx or network errors, and fails otherwise; its output is a `TransferResult`.
-
-### Watching work
+**4. Enqueue.**
 
 ```swift
-for await info in errand.updates(for: id) {          // ends when the work finishes
-    print(info.state, info.progress(Int.self) ?? 0)
+let chain = WorkChain(try WorkRequest(CompressPhoto.self, input: photo))
+    .then(try .upload(UploadWork(url: api, file: compressedURL), constraints: [.network(.unmetered), .requiresCharging]))
+try await errand.enqueueUnique("backup-\(photo.id)", policy: .keep, chain)
+
+for await infos in errand.updates(uniqueName: "backup-\(photo.id)") {
+    print(infos.map(\.state))     // the chain's steps, on every change
 }
-for await uploads in errand.updates(taggedWith: "upload") { … }   // [WorkInfo] on every change
 ```
 
-In SwiftUI, use `WorkMonitor` (`@Observable`, iOS 17+) or `WorkMonitorObject` (`ObservableObject`, iOS 16):
+In SwiftUI: `WorkMonitor(errand:filter:)` (`@Observable`, iOS 17+) or `WorkMonitorObject` (iOS 16).
+For debugging: `ErrandInspector(errand:)` from `ErrandUI`.
+
+## What iOS guarantees, and what it doesn't
+
+Errand promises that **work will run eventually, when its constraints allow, and is never lost**. It can't promise *when*:
+
+- **iOS decides when background time comes.** `earliestBeginDate` is only a lower bound. Windows depend on battery,
+  usage and how often the app is opened, and work can wait hours. Exact-time execution isn't possible.
+- **Windows are short and can end at any moment:** refresh about 30 s, processing usually minutes. Errand stops
+  work cooperatively, puts it back in the queue (not counted as a retry), and resumes it from its last checkpoint.
+- **Force-quitting** the app (swiping it away) makes iOS drop its pending background requests and cancel its
+  transfers until the app is opened again. Errand resubmits on the next launch.
+- **Background App Refresh off or Low Power Mode on** may mean no background windows at all; work then runs the
+  next time the app is in the foreground.
+- **Delivery is at least once.** The app can die after a worker finished but before its result was saved, so
+  workers must be idempotent (checkpoints, upserts, idempotency keys).
+
+The [DocC article](Sources/Errand/Errand.docc/WhatIOSGuarantees.md) has the details.
+
+## Testing
+
+`ErrandTesting` replaces everything Errand gets from the system, so whole flows run in milliseconds:
 
 ```swift
-@State private var uploads = WorkMonitor(errand: errand, filter: .tagged("upload"))
+let clock = ManualClock()
+let scheduler = SimulatedScheduler(clock: clock)
+let errand = try Errand(storeURL: url, workers: workers, backend: scheduler, clock: clock,
+                        conditions: scheduler.conditions, lifecycle: SimulatedLifecycle(), transfers: nil)
+errand.registerBackgroundTasks()
+try await errand.enqueue(request)
+
+let report = try await scheduler.runBackgroundTask(.refresh)   // a 30-second window on the manual clock
+await scheduler.forceQuit(errand)                              // then relaunch with a new Errand on the same store
 ```
 
-`ErrandInspector(errand:)` (in `ErrandUI`) lists all work with its history, and can run it now, cancel it, or simulate a background launch.
-
-### Simulating background launches
-
-`BGTaskScheduler` doesn't run tasks in the Simulator. On a device, pause in the debugger after enqueueing work and run:
+On a device, trigger real launches from the debugger:
 
 ```
 e -l objc -- (void)[[BGTaskScheduler sharedScheduler] _simulateLaunchForTaskWithIdentifier:@"<bundle ID>.errand.processing"]
 e -l objc -- (void)[[BGTaskScheduler sharedScheduler] _simulateExpirationForTaskWithIdentifier:@"<bundle ID>.errand.processing"]
 ```
 
-[`Examples/ErrandDeviceCheck`](Examples/ErrandDeviceCheck) is a small app that runs a scripted check of all this on a device.
+The [testing article](Sources/Errand/Errand.docc/TestingBackgroundWork.md) has a device checklist.
+
+## Examples
+
+- [`Examples/PhotoBackup`](Examples/PhotoBackup): pick photos; each is compressed, uploaded and recorded by a
+  unique chain with Wi-Fi and charging constraints, with live progress and the inspector.
+- [`Examples/ErrandDeviceCheck`](Examples/ErrandDeviceCheck): a scripted self-test of Errand against the real
+  `BGTaskScheduler` on a device.
+
+## Documentation
+
+The API is documented with DocC: in Xcode, choose *Product › Build Documentation*. Articles:
+[Getting started](Sources/Errand/Errand.docc/GettingStarted.md),
+[What iOS guarantees](Sources/Errand/Errand.docc/WhatIOSGuarantees.md),
+[Testing background work](Sources/Errand/Errand.docc/TestingBackgroundWork.md).
 
 ## License
 

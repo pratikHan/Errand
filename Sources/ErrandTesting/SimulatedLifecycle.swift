@@ -1,7 +1,7 @@
 import Errand
 import Foundation
 
-/// An ``AppLifecycle`` you drive in tests: move the app between foreground and background,
+/// An `AppLifecycle` you drive in tests: move the app between foreground and background,
 /// and run out the extra background time it borrowed.
 ///
 /// ```swift
