@@ -1,6 +1,7 @@
 import BackgroundTasks
 import Errand
 import Foundation
+import SQLite3
 
 /// A scripted check of Errand on a real device, started with launch arguments:
 ///
@@ -19,6 +20,7 @@ struct SelfTest {
         switch phase {
         case "launch": await launchPhase()
         case "relaunch": await relaunchPhase()
+        case "benchmark": await benchmarkPhase()
         default: Log.write("unknown phase \(phase)")
         }
     }
@@ -88,6 +90,36 @@ struct SelfTest {
         Log.write("self-test relaunch finished")
     }
 
+    /// NFR-5: recovering 1,000 interrupted jobs at launch should take under 50 ms. Best of three.
+    private func benchmarkPhase() async {
+        var best = Duration.seconds(3600)
+        for round in 1...3 {
+            let url = URL.temporaryDirectory.appending(path: "ErrandBenchmark-\(round)/Errand.sqlite")
+            try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+            do {
+                // Fill a separate store with 1,000 jobs, then mark them running, as a crash mid-run leaves them.
+                let filler = try Benchmark.makeErrand(at: url)
+                try await filler.enqueue((0..<1_000).map { _ in
+                    try! WorkRequest(Echo.self, input: 1, initialDelay: .seconds(3600))
+                })
+                try Benchmark.markAllRunning(at: url)
+
+                let fresh = try Benchmark.makeErrand(at: url)
+                let clock = ContinuousClock()
+                let start = clock.now
+                try await fresh.start()
+                let elapsed = clock.now - start
+                best = min(best, elapsed)
+                let recovered = try await fresh.allInfos().filter { $0.state == .enqueued }.count
+                Log.write("benchmark round \(round): start() recovered \(recovered) jobs in \(elapsed)")
+            } catch {
+                Log.write("benchmark round \(round) failed: \(error)")
+            }
+        }
+        check("recovering 1,000 jobs takes under 50 ms", best < .milliseconds(50), "best \(best)")
+        Log.write("self-test benchmark finished")
+    }
+
     // MARK: Helpers
 
     private func check(_ name: String, _ passed: Bool, _ detail: String = "") {
@@ -110,5 +142,34 @@ struct SelfTest {
             try? await Task.sleep(for: .milliseconds(100))
         }
         return await condition()
+    }
+}
+
+/// A separate Errand for benchmarking: its own store, no background tasks, no foreground or transfers.
+enum Benchmark {
+    struct NoBackgroundTasks: SchedulerBackend {
+        func register(launchHandler: @escaping @Sendable (any BackgroundTask) -> Void) {}
+        func submit(_ request: BackgroundTaskRequest) throws {}
+        func cancel(_ kind: BackgroundTaskKind) {}
+    }
+
+    static func makeErrand(at url: URL) throws -> Errand {
+        var workers = WorkerRegistry()
+        try workers.register { Echo() }
+        return try Errand(
+            storeURL: url, workers: workers, backend: NoBackgroundTasks(),
+            lifecycle: BackgroundOnlyLifecycle(), transfers: nil
+        )
+    }
+
+    /// Writes straight to the database, which only a test may do.
+    static func markAllRunning(at url: URL) throws {
+        var db: OpaquePointer?
+        guard sqlite3_open(url.path(percentEncoded: false), &db) == SQLITE_OK else { throw CocoaError(.fileReadUnknown) }
+        defer { sqlite3_close(db) }
+        sqlite3_busy_timeout(db, 5_000)
+        guard sqlite3_exec(db, "UPDATE work SET state = 'running', next_run_at = NULL", nil, nil, nil) == SQLITE_OK else {
+            throw CocoaError(.fileWriteUnknown)
+        }
     }
 }

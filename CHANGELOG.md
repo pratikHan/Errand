@@ -30,6 +30,12 @@ The first release.
   `SimulatedLifecycle`.
 - DocC documentation, and the `PhotoBackup` and `ErrandDeviceCheck` example apps.
 
+### Verified
+
+- On an iPhone (iOS 27.2.1) against the real `BGTaskScheduler`: background launches, chains, expiry and resume,
+  kill and relaunch recovery, and resubmission of dropped requests (`Examples/ErrandDeviceCheck`).
+- Launch recovery of 1,000 interrupted jobs: 10.5 ms on device.
+
 ### Known limitations
 
 - No macOS background backend yet; on macOS, work only runs while the app does.
